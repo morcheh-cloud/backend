@@ -18,6 +18,7 @@ import (
 
 	"github.com/morche/backend/internal/auth"
 	"github.com/morche/backend/internal/proxmox"
+	"github.com/morche/backend/internal/vsphere"
 )
 
 // A console is opened in two steps: the API asks Proxmox for a ticket and
@@ -33,6 +34,8 @@ type pveConsoleGrant struct {
 	vmid    int
 	mode    string // vnc | term
 	ticket  proxmox.ConsoleTicket
+	// webmks: a vSphere machine's screen instead.
+	webmks  *vsphere.Ticket
 	expires time.Time
 }
 
@@ -78,10 +81,10 @@ func (c *pveConsoles) take(token string) (pveConsoleGrant, bool) {
 // PVEConsole is what the browser needs to attach.
 type PVEConsole struct {
 	Token    string `json:"token" doc:"One-time, good for 30 s: pass it to the websocket"`
-	Mode     string `json:"mode" enum:"vnc,term"`
+	Mode     string `json:"mode" enum:"vnc,term,webmks"`
 	Password string `json:"password,omitempty" doc:"VNC password for noVNC (vnc only)"`
 	Node     string `json:"node"`
-	Kind     string `json:"kind" enum:"qemu,lxc"`
+	Kind     string `json:"kind" enum:"qemu,lxc,vmware"`
 }
 
 func registerPVEConsole(api huma.API, r chi.Router, h *pveHandler, origins []string) {
@@ -183,6 +186,25 @@ func (h *pveHandler) consoleSocket(origins []string) http.HandlerFunc {
 		g, ok := consoles.take(r.URL.Query().Get("token"))
 		if !ok || g.cluster.String() != clusterID || g.user != p.User.ID {
 			fail(http.StatusGone, "This console link has run out. Open the console again.")
+			return
+		}
+		if g.webmks != nil {
+			c, err := h.cluster(ctx, clusterID)
+			if err != nil {
+				fail(http.StatusNotFound, "Connection not found")
+				return
+			}
+			dctx, done := context.WithTimeout(ctx, 15*time.Second)
+			up, err := h.dialWebMKS(dctx, c, *g.webmks)
+			done()
+			if err != nil {
+				fail(http.StatusBadGateway, "Couldn't reach the machine's screen: "+err.Error())
+				return
+			}
+			defer up.CloseNow()
+			up.SetReadLimit(16 << 20)
+			relayVNC(ctx, cancel, ws, up)
+			ws.Close(websocket.StatusNormalClosure, "")
 			return
 		}
 		_, cl, err := h.withCluster(ctx, clusterID)

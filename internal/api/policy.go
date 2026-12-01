@@ -843,6 +843,17 @@ var policies = map[string]policy{
 	"delete-pve-guest":               onPVECluster(auth.Owner),
 	"delete-pve-volume":              onPVECluster(auth.Owner),
 	"get-server-pve-link":            onServer(auth.Viewer),
+	"get-vsphere-vm":                 onPVECluster(auth.Viewer),
+	"get-vsphere-vm-performance":     onPVECluster(auth.Viewer),
+	"list-vsphere-vm-events":         onPVECluster(auth.Viewer),
+	"power-vsphere-vm":               onPVECluster(auth.Operator),
+	"create-vsphere-snapshot":        onPVECluster(auth.Engineer),
+	"revert-vsphere-snapshot":        onPVECluster(auth.Engineer),
+	"delete-vsphere-snapshot":        onPVECluster(auth.Engineer),
+	"delete-all-vsphere-snapshots":   onPVECluster(auth.Engineer),
+	"link-vsphere-vm":                onPVECluster(auth.Engineer),
+	"unlink-vsphere-vm":              onPVECluster(auth.Engineer),
+	"open-vsphere-console":           onPVECluster(auth.Engineer),
 
 	// Reverse proxies
 	"list-proxy-kinds":                   active,

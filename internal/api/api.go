@@ -196,6 +196,8 @@ func build(cfg *config.Config, db *pgxpool.Pool, rdb *cache.Cache, box *secrets.
 	registerPVEGuests(api, pve)
 	registerPVEInfra(api, pve)
 	registerPVEConsole(api, r, pve, cfg.CORSOrigins)
+	registerVSphere(api, pve)
+	registerVSphereConsole(api, pve)
 	startPVEMonitor(pve, cfg.PVECheckInterval)
 	cloudH := &cloudHandler{q: sqlc.New(db), box: box, authz: a, fakeURL: cfg.ArvanFakeURL, cache: map[uuid.UUID]cloudCached{}, res: map[uuid.UUID]cloudResCached{}}
 	tunnelsH := newTunnelHandler(sqlc.New(db), box, a, servers)

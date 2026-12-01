@@ -102,6 +102,26 @@ func NormalizeFingerprint(raw string) string {
 	return b.String()
 }
 
+// NormalizeHex writes any hex digest as AA:BB:… upper case ("" when it
+// isn't hex).
+func NormalizeHex(raw string) string {
+	s := strings.ToUpper(strings.NewReplacer(":", "", " ", "", "-", "").Replace(strings.TrimSpace(raw)))
+	if s == "" || len(s)%2 != 0 {
+		return ""
+	}
+	if _, err := hex.DecodeString(s); err != nil {
+		return ""
+	}
+	var b strings.Builder
+	for i := 0; i < len(s); i += 2 {
+		if i > 0 {
+			b.WriteByte(':')
+		}
+		b.WriteString(s[i : i+2])
+	}
+	return b.String()
+}
+
 // FingerprintOf is a certificate's SHA-256 fingerprint as AA:BB:….
 func FingerprintOf(der []byte) string {
 	sum := sha256.Sum256(der)
@@ -132,6 +152,12 @@ func tlsConfig(cfg Config) *tls.Config {
 		c.InsecureSkipVerify = true
 	}
 	return c
+}
+
+// TLSConfig is the TLS setup for a pinned fingerprint (or skipping the
+// check), shared with other platforms' clients.
+func TLSConfig(fingerprint string, skipVerify bool) *tls.Config {
+	return tlsConfig(Config{Fingerprint: fingerprint, SkipVerify: skipVerify})
 }
 
 // TLS is the client's TLS setup, for the console's websocket.

@@ -27,7 +27,7 @@ import (
 // hand. Ownership is information: it grants no access.
 
 // Kinds Morche keeps in step with a section of its own.
-var linkedAssetKinds = []string{"server", "database", "storage", "dns_server", "proxy", "website", "vm_cluster", "cloud_account", "web_service", "compose_project", "application"}
+var linkedAssetKinds = []string{"server", "database", "storage", "dns_server", "proxy", "website", "vm_cluster", "vm_guest", "cloud_account", "web_service", "compose_project", "application"}
 
 // Kinds the team enters by hand.
 var manualAssetKinds = []string{"hardware", "virtual_machine", "cloud_resource", "software", "service", "license", "domain", "certificate", "subscription", "contract", "other"}

@@ -13,13 +13,14 @@ import (
 )
 
 const createPVECluster = `-- name: CreatePVECluster :one
-INSERT INTO pve_clusters (workspace_id, name, url, token_id, secret_enc, fingerprint, tls_skip_verify, allow_internal, description)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-RETURNING id, workspace_id, name, url, token_id, secret_enc, fingerprint, tls_skip_verify, allow_internal, description, favorite, status, status_message, version, cluster_name, node_count, nodes_online, guest_count, running_count, latency_ms, last_checked_at, last_online_at, created_at, updated_at, tunnel_id
+INSERT INTO pve_clusters (workspace_id, kind, name, url, token_id, secret_enc, fingerprint, tls_skip_verify, allow_internal, description)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+RETURNING id, workspace_id, name, url, token_id, secret_enc, fingerprint, tls_skip_verify, allow_internal, description, favorite, status, status_message, version, cluster_name, node_count, nodes_online, guest_count, running_count, latency_ms, last_checked_at, last_online_at, created_at, updated_at, tunnel_id, kind
 `
 
 type CreatePVEClusterParams struct {
 	WorkspaceID   uuid.UUID `json:"workspace_id"`
+	Kind          string    `json:"kind"`
 	Name          string    `json:"name"`
 	Url           string    `json:"url"`
 	TokenID       string    `json:"token_id"`
@@ -33,6 +34,7 @@ type CreatePVEClusterParams struct {
 func (q *Queries) CreatePVECluster(ctx context.Context, arg CreatePVEClusterParams) (PveCluster, error) {
 	row := q.db.QueryRow(ctx, createPVECluster,
 		arg.WorkspaceID,
+		arg.Kind,
 		arg.Name,
 		arg.Url,
 		arg.TokenID,
@@ -69,6 +71,7 @@ func (q *Queries) CreatePVECluster(ctx context.Context, arg CreatePVEClusterPara
 		&i.CreatedAt,
 		&i.UpdatedAt,
 		&i.TunnelID,
+		&i.Kind,
 	)
 	return i, err
 }
@@ -105,8 +108,23 @@ func (q *Queries) DeletePVELinkForServer(ctx context.Context, serverID uuid.UUID
 	return err
 }
 
+const deleteVMGuestsExcept = `-- name: DeleteVMGuestsExcept :exec
+DELETE FROM vm_guests WHERE cluster_id = $1 AND NOT (vmid = ANY ($2::int[]))
+`
+
+type DeleteVMGuestsExceptParams struct {
+	ClusterID uuid.UUID `json:"cluster_id"`
+	Vmids     []int32   `json:"vmids"`
+}
+
+// Machines gone from the platform.
+func (q *Queries) DeleteVMGuestsExcept(ctx context.Context, arg DeleteVMGuestsExceptParams) error {
+	_, err := q.db.Exec(ctx, deleteVMGuestsExcept, arg.ClusterID, arg.Vmids)
+	return err
+}
+
 const getPVECluster = `-- name: GetPVECluster :one
-SELECT id, workspace_id, name, url, token_id, secret_enc, fingerprint, tls_skip_verify, allow_internal, description, favorite, status, status_message, version, cluster_name, node_count, nodes_online, guest_count, running_count, latency_ms, last_checked_at, last_online_at, created_at, updated_at, tunnel_id FROM pve_clusters WHERE id = $1
+SELECT id, workspace_id, name, url, token_id, secret_enc, fingerprint, tls_skip_verify, allow_internal, description, favorite, status, status_message, version, cluster_name, node_count, nodes_online, guest_count, running_count, latency_ms, last_checked_at, last_online_at, created_at, updated_at, tunnel_id, kind FROM pve_clusters WHERE id = $1
 `
 
 func (q *Queries) GetPVECluster(ctx context.Context, id uuid.UUID) (PveCluster, error) {
@@ -138,6 +156,7 @@ func (q *Queries) GetPVECluster(ctx context.Context, id uuid.UUID) (PveCluster, 
 		&i.CreatedAt,
 		&i.UpdatedAt,
 		&i.TunnelID,
+		&i.Kind,
 	)
 	return i, err
 }
@@ -203,7 +222,7 @@ func (q *Queries) GetPVELinkForServer(ctx context.Context, serverID uuid.UUID) (
 }
 
 const listAllPVEClusters = `-- name: ListAllPVEClusters :many
-SELECT id, workspace_id, name, url, token_id, secret_enc, fingerprint, tls_skip_verify, allow_internal, description, favorite, status, status_message, version, cluster_name, node_count, nodes_online, guest_count, running_count, latency_ms, last_checked_at, last_online_at, created_at, updated_at, tunnel_id FROM pve_clusters ORDER BY workspace_id, lower(name)
+SELECT id, workspace_id, name, url, token_id, secret_enc, fingerprint, tls_skip_verify, allow_internal, description, favorite, status, status_message, version, cluster_name, node_count, nodes_online, guest_count, running_count, latency_ms, last_checked_at, last_online_at, created_at, updated_at, tunnel_id, kind FROM pve_clusters ORDER BY workspace_id, lower(name)
 `
 
 func (q *Queries) ListAllPVEClusters(ctx context.Context) ([]PveCluster, error) {
@@ -241,6 +260,7 @@ func (q *Queries) ListAllPVEClusters(ctx context.Context) ([]PveCluster, error) 
 			&i.CreatedAt,
 			&i.UpdatedAt,
 			&i.TunnelID,
+			&i.Kind,
 		); err != nil {
 			return nil, err
 		}
@@ -253,7 +273,7 @@ func (q *Queries) ListAllPVEClusters(ctx context.Context) ([]PveCluster, error) 
 }
 
 const listPVEClusters = `-- name: ListPVEClusters :many
-SELECT id, workspace_id, name, url, token_id, secret_enc, fingerprint, tls_skip_verify, allow_internal, description, favorite, status, status_message, version, cluster_name, node_count, nodes_online, guest_count, running_count, latency_ms, last_checked_at, last_online_at, created_at, updated_at, tunnel_id FROM pve_clusters
+SELECT id, workspace_id, name, url, token_id, secret_enc, fingerprint, tls_skip_verify, allow_internal, description, favorite, status, status_message, version, cluster_name, node_count, nodes_online, guest_count, running_count, latency_ms, last_checked_at, last_online_at, created_at, updated_at, tunnel_id, kind FROM pve_clusters
 WHERE ($1::bool OR workspace_id = ANY ($2::uuid[]))
   AND ($3::uuid IS NULL OR workspace_id = $3::uuid)
 ORDER BY favorite DESC, lower(name)
@@ -300,6 +320,7 @@ func (q *Queries) ListPVEClusters(ctx context.Context, arg ListPVEClustersParams
 			&i.CreatedAt,
 			&i.UpdatedAt,
 			&i.TunnelID,
+			&i.Kind,
 		); err != nil {
 			return nil, err
 		}
@@ -312,7 +333,7 @@ func (q *Queries) ListPVEClusters(ctx context.Context, arg ListPVEClustersParams
 }
 
 const listPVEClustersDueForCheck = `-- name: ListPVEClustersDueForCheck :many
-SELECT id, workspace_id, name, url, token_id, secret_enc, fingerprint, tls_skip_verify, allow_internal, description, favorite, status, status_message, version, cluster_name, node_count, nodes_online, guest_count, running_count, latency_ms, last_checked_at, last_online_at, created_at, updated_at, tunnel_id FROM pve_clusters
+SELECT id, workspace_id, name, url, token_id, secret_enc, fingerprint, tls_skip_verify, allow_internal, description, favorite, status, status_message, version, cluster_name, node_count, nodes_online, guest_count, running_count, latency_ms, last_checked_at, last_online_at, created_at, updated_at, tunnel_id, kind FROM pve_clusters
 WHERE last_checked_at IS NULL OR last_checked_at < $1::timestamptz
 ORDER BY last_checked_at NULLS FIRST
 `
@@ -354,6 +375,7 @@ func (q *Queries) ListPVEClustersDueForCheck(ctx context.Context, before time.Ti
 			&i.CreatedAt,
 			&i.UpdatedAt,
 			&i.TunnelID,
+			&i.Kind,
 		); err != nil {
 			return nil, err
 		}
@@ -421,7 +443,7 @@ UPDATE pve_clusters SET
     last_checked_at = now(),
     last_online_at = CASE WHEN $1 = 'online' THEN now() ELSE last_online_at END
 WHERE id = $10
-RETURNING id, workspace_id, name, url, token_id, secret_enc, fingerprint, tls_skip_verify, allow_internal, description, favorite, status, status_message, version, cluster_name, node_count, nodes_online, guest_count, running_count, latency_ms, last_checked_at, last_online_at, created_at, updated_at, tunnel_id
+RETURNING id, workspace_id, name, url, token_id, secret_enc, fingerprint, tls_skip_verify, allow_internal, description, favorite, status, status_message, version, cluster_name, node_count, nodes_online, guest_count, running_count, latency_ms, last_checked_at, last_online_at, created_at, updated_at, tunnel_id, kind
 `
 
 type RecordPVEClusterCheckParams struct {
@@ -478,12 +500,13 @@ func (q *Queries) RecordPVEClusterCheck(ctx context.Context, arg RecordPVECluste
 		&i.CreatedAt,
 		&i.UpdatedAt,
 		&i.TunnelID,
+		&i.Kind,
 	)
 	return i, err
 }
 
 const setPVEClusterFavorite = `-- name: SetPVEClusterFavorite :one
-UPDATE pve_clusters SET favorite = $1, updated_at = now() WHERE id = $2 RETURNING id, workspace_id, name, url, token_id, secret_enc, fingerprint, tls_skip_verify, allow_internal, description, favorite, status, status_message, version, cluster_name, node_count, nodes_online, guest_count, running_count, latency_ms, last_checked_at, last_online_at, created_at, updated_at, tunnel_id
+UPDATE pve_clusters SET favorite = $1, updated_at = now() WHERE id = $2 RETURNING id, workspace_id, name, url, token_id, secret_enc, fingerprint, tls_skip_verify, allow_internal, description, favorite, status, status_message, version, cluster_name, node_count, nodes_online, guest_count, running_count, latency_ms, last_checked_at, last_online_at, created_at, updated_at, tunnel_id, kind
 `
 
 type SetPVEClusterFavoriteParams struct {
@@ -520,6 +543,7 @@ func (q *Queries) SetPVEClusterFavorite(ctx context.Context, arg SetPVEClusterFa
 		&i.CreatedAt,
 		&i.UpdatedAt,
 		&i.TunnelID,
+		&i.Kind,
 	)
 	return i, err
 }
@@ -562,7 +586,7 @@ UPDATE pve_clusters SET
     description = $8,
     updated_at = now()
 WHERE id = $9
-RETURNING id, workspace_id, name, url, token_id, secret_enc, fingerprint, tls_skip_verify, allow_internal, description, favorite, status, status_message, version, cluster_name, node_count, nodes_online, guest_count, running_count, latency_ms, last_checked_at, last_online_at, created_at, updated_at, tunnel_id
+RETURNING id, workspace_id, name, url, token_id, secret_enc, fingerprint, tls_skip_verify, allow_internal, description, favorite, status, status_message, version, cluster_name, node_count, nodes_online, guest_count, running_count, latency_ms, last_checked_at, last_online_at, created_at, updated_at, tunnel_id, kind
 `
 
 type UpdatePVEClusterParams struct {
@@ -617,6 +641,30 @@ func (q *Queries) UpdatePVECluster(ctx context.Context, arg UpdatePVEClusterPara
 		&i.CreatedAt,
 		&i.UpdatedAt,
 		&i.TunnelID,
+		&i.Kind,
 	)
 	return i, err
+}
+
+const upsertVMGuests = `-- name: UpsertVMGuests :exec
+INSERT INTO vm_guests (cluster_id, vmid, kind, name, status, node, folder, os, ips, tags, cpus, maxmem, maxdisk, seen_at)
+SELECT $1::uuid, g.vmid, g.kind, g.name, g.status, g.node, g.folder, g.os,
+    coalesce(g.ips, '{}'), coalesce(g.tags, '{}'), g.cpus, g.maxmem, g.maxdisk, now()
+FROM jsonb_to_recordset($2::jsonb) AS g(vmid int, kind text, name text, status text, node text,
+    folder text, os text, ips text[], tags text[], cpus real, maxmem bigint, maxdisk bigint)
+ON CONFLICT (cluster_id, vmid) DO UPDATE SET
+    kind = EXCLUDED.kind, name = EXCLUDED.name, status = EXCLUDED.status, node = EXCLUDED.node,
+    folder = EXCLUDED.folder, os = EXCLUDED.os, ips = EXCLUDED.ips, tags = EXCLUDED.tags,
+    cpus = EXCLUDED.cpus, maxmem = EXCLUDED.maxmem, maxdisk = EXCLUDED.maxdisk, seen_at = now()
+`
+
+type UpsertVMGuestsParams struct {
+	ClusterID uuid.UUID `json:"cluster_id"`
+	Rows      []byte    `json:"rows"`
+}
+
+// The machines a platform has now, as a JSON array of rows.
+func (q *Queries) UpsertVMGuests(ctx context.Context, arg UpsertVMGuestsParams) error {
+	_, err := q.db.Exec(ctx, upsertVMGuests, arg.ClusterID, arg.Rows)
+	return err
 }

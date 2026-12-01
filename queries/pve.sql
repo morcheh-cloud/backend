@@ -21,8 +21,8 @@ WHERE last_checked_at IS NULL OR last_checked_at < @before::timestamptz
 ORDER BY last_checked_at NULLS FIRST;
 
 -- name: CreatePVECluster :one
-INSERT INTO pve_clusters (workspace_id, name, url, token_id, secret_enc, fingerprint, tls_skip_verify, allow_internal, description)
-VALUES (@workspace_id, @name, @url, @token_id, @secret_enc, @fingerprint, @tls_skip_verify, @allow_internal, @description)
+INSERT INTO pve_clusters (workspace_id, kind, name, url, token_id, secret_enc, fingerprint, tls_skip_verify, allow_internal, description)
+VALUES (@workspace_id, @kind, @name, @url, @token_id, @secret_enc, @fingerprint, @tls_skip_verify, @allow_internal, @description)
 RETURNING *;
 
 -- name: UpdatePVECluster :one
@@ -91,3 +91,19 @@ RETURNING *;
 
 -- name: DeletePVELink :exec
 DELETE FROM pve_vm_links WHERE cluster_id = @cluster_id AND vmid = @vmid;
+
+-- name: UpsertVMGuests :exec
+-- The machines a platform has now, as a JSON array of rows.
+INSERT INTO vm_guests (cluster_id, vmid, kind, name, status, node, folder, os, ips, tags, cpus, maxmem, maxdisk, seen_at)
+SELECT @cluster_id::uuid, g.vmid, g.kind, g.name, g.status, g.node, g.folder, g.os,
+    coalesce(g.ips, '{}'), coalesce(g.tags, '{}'), g.cpus, g.maxmem, g.maxdisk, now()
+FROM jsonb_to_recordset(@rows::jsonb) AS g(vmid int, kind text, name text, status text, node text,
+    folder text, os text, ips text[], tags text[], cpus real, maxmem bigint, maxdisk bigint)
+ON CONFLICT (cluster_id, vmid) DO UPDATE SET
+    kind = EXCLUDED.kind, name = EXCLUDED.name, status = EXCLUDED.status, node = EXCLUDED.node,
+    folder = EXCLUDED.folder, os = EXCLUDED.os, ips = EXCLUDED.ips, tags = EXCLUDED.tags,
+    cpus = EXCLUDED.cpus, maxmem = EXCLUDED.maxmem, maxdisk = EXCLUDED.maxdisk, seen_at = now();
+
+-- name: DeleteVMGuestsExcept :exec
+-- Machines gone from the platform.
+DELETE FROM vm_guests WHERE cluster_id = @cluster_id AND NOT (vmid = ANY (@vmids::int[]));

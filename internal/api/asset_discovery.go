@@ -194,7 +194,7 @@ func (h *assetHandler) runDiscovery(ctx context.Context, t *jobs.Task) (any, err
 
 	// 2. Proxmox guests that aren't panel servers.
 	if h.pve != nil {
-		t.Update(func(pr *jobs.Progress) { pr.Phase = "Reading Proxmox" })
+		t.Update(func(pr *jobs.Progress) { pr.Phase = "Reading virtual machine platforms" })
 		clusters, _ := h.q.DiscoveryPVEClusters(ctx, ws)
 		links, _ := h.q.DiscoveryPVELinks(ctx, ws)
 		ok := true
@@ -232,12 +232,15 @@ func (h *assetHandler) runDiscovery(ctx context.Context, t *jobs.Task) (any, err
 					kind = "Container"
 				}
 				detail := fmt.Sprintf("%s %d on %s · %s", kind, g.VMID, g.Node, g.Status)
+				if g.Kind == "vmware" {
+					detail = fmt.Sprintf("vSphere VM on %s · %s", g.Node, g.Status)
+				}
 				if len(g.IPs) > 0 {
 					detail += " · " + strings.Join(g.IPs, ", ")
 				}
 				add(discoveryFinding{key: key, kind: "virtual_machine", source: "proxmox", title: g.Name + " (" + c.Name + ")", detail: detail,
 					data: map[string]any{"cluster_id": c.ID.String(), "cluster_name": c.Name, "vmid": g.VMID, "name": g.Name,
-						"guest_kind": g.Kind, "node": g.Node, "status": g.Status, "ips": g.IPs, "cpus": g.CPUs, "maxmem": g.MaxMem, "maxdisk": g.MaxDisk}})
+						"guest_kind": g.Kind, "os": g.OS, "node": g.Node, "status": g.Status, "ips": g.IPs, "cpus": g.CPUs, "maxmem": g.MaxMem, "maxdisk": g.MaxDisk}})
 			}
 		}
 		if ok {
@@ -412,6 +415,16 @@ func trackBody(d sqlc.AssetDiscovery) AssetBody {
 		b.Kind, b.Category, b.Name = "virtual_machine", "Proxmox", s("name")
 		b.Vendor = "Proxmox VE"
 		b.Fields["Cluster"], b.Fields["VMID"], b.Fields["Node"] = s("cluster_name"), s("vmid"), s("node")
+		if s("guest_kind") == "vmware" {
+			b.Category, b.Vendor = "VMware", "VMware vSphere"
+			delete(b.Fields, "VMID")
+			delete(b.Fields, "Node")
+			b.Fields["Connection"], b.Fields["Host"] = s("cluster_name"), s("node")
+			delete(b.Fields, "Cluster")
+			if os := s("os"); os != "" {
+				b.Fields["Operating system"] = os
+			}
+		}
 	case "cloud_server":
 		b.Kind, b.Category, b.Name = "cloud_resource", "Cloud server", s("name")
 		b.Vendor, b.Location = s("provider"), s("region")

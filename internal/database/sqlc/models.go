@@ -373,11 +373,11 @@ type AssetSource struct {
 }
 
 type AssetSourceLink struct {
-	FromKind string `json:"from_kind"`
-	FromRef  string `json:"from_ref"`
-	ToKind   string `json:"to_kind"`
-	ToRef    string `json:"to_ref"`
-	Kind     string `json:"kind"`
+	FromKind string      `json:"from_kind"`
+	FromRef  string      `json:"from_ref"`
+	ToKind   string      `json:"to_kind"`
+	ToRef    interface{} `json:"to_ref"`
+	Kind     string      `json:"kind"`
 }
 
 type Automation struct {
@@ -1432,6 +1432,7 @@ type PveCluster struct {
 	CreatedAt     time.Time  `json:"created_at"`
 	UpdatedAt     time.Time  `json:"updated_at"`
 	TunnelID      *uuid.UUID `json:"tunnel_id"`
+	Kind          string     `json:"kind"`
 }
 
 type PveVmLink struct {
@@ -1913,6 +1914,23 @@ type UserGroup struct {
 	Description string    `json:"description"`
 	CreatedAt   time.Time `json:"created_at"`
 	UpdatedAt   time.Time `json:"updated_at"`
+}
+
+type VmGuest struct {
+	ClusterID uuid.UUID `json:"cluster_id"`
+	Vmid      int32     `json:"vmid"`
+	Kind      string    `json:"kind"`
+	Name      string    `json:"name"`
+	Status    string    `json:"status"`
+	Node      string    `json:"node"`
+	Folder    string    `json:"folder"`
+	Os        string    `json:"os"`
+	Ips       []string  `json:"ips"`
+	Tags      []string  `json:"tags"`
+	Cpus      float32   `json:"cpus"`
+	Maxmem    int64     `json:"maxmem"`
+	Maxdisk   int64     `json:"maxdisk"`
+	SeenAt    time.Time `json:"seen_at"`
 }
 
 type Webhook struct {

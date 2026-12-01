@@ -275,6 +275,8 @@ type Querier interface {
 	DeleteUser(ctx context.Context, id uuid.UUID) (int64, error)
 	DeleteUserApiToken(ctx context.Context, arg DeleteUserApiTokenParams) (int64, error)
 	DeleteUserSessions(ctx context.Context, userID uuid.UUID) error
+	// Machines gone from the platform.
+	DeleteVMGuestsExcept(ctx context.Context, arg DeleteVMGuestsExceptParams) error
 	DeleteWebhook(ctx context.Context, id uuid.UUID) error
 	DeleteWorkspace(ctx context.Context, id uuid.UUID) (int64, error)
 	DeleteWorkspaceLogo(ctx context.Context, workspaceID uuid.UUID) error
@@ -1180,6 +1182,8 @@ type Querier interface {
 	UpsertDockerSettings(ctx context.Context, arg UpsertDockerSettingsParams) (DockerSetting, error)
 	UpsertGrant(ctx context.Context, arg UpsertGrantParams) (AccessGrant, error)
 	UpsertPitr(ctx context.Context, arg UpsertPitrParams) (DatabasePitr, error)
+	// The machines a platform has now, as a JSON array of rows.
+	UpsertVMGuests(ctx context.Context, arg UpsertVMGuestsParams) error
 	UserStatusCounts(ctx context.Context) ([]UserStatusCountsRow, error)
 	// A workspace's servers a scan can reach now.
 	WorkspaceServersToScan(ctx context.Context, workspaceID uuid.UUID) ([]uuid.UUID, error)

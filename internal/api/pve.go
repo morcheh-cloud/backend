@@ -18,6 +18,7 @@ import (
 	"github.com/morche/backend/internal/jobs"
 	"github.com/morche/backend/internal/proxmox"
 	"github.com/morche/backend/internal/secrets"
+	"github.com/morche/backend/internal/vsphere"
 )
 
 // pveHandler connects Morche to Proxmox VE clusters. Only the connection and
@@ -34,13 +35,17 @@ type PVEClusterIDPath struct {
 	ID string `path:"id" format:"uuid"`
 }
 
-// PVECluster is a connection. The token's secret never leaves the backend.
+// PVECluster is a connection to a virtual machine platform: Proxmox VE or
+// VMware vSphere. The token's secret (or the password) never leaves the
+// backend.
 type PVECluster struct {
 	ID            string     `json:"id" format:"uuid"`
 	WorkspaceID   string     `json:"workspace_id" format:"uuid"`
+	Kind          string     `json:"kind" enum:"proxmox,vsphere"`
 	Name          string     `json:"name"`
 	URL           string     `json:"url"`
-	TokenID       string     `json:"token_id" doc:"user@realm!tokenname"`
+	TokenID       string     `json:"token_id" doc:"Proxmox: user@realm!tokenname; empty for vSphere"`
+	Username      string     `json:"username" doc:"vSphere: the user Morche logs in as; empty for Proxmox"`
 	Fingerprint   string     `json:"fingerprint" doc:"The pinned certificate (SHA-256), empty when not pinned"`
 	TLSSkipVerify bool       `json:"tls_skip_verify"`
 	AllowInternal bool       `json:"allow_internal"`
@@ -50,7 +55,7 @@ type PVECluster struct {
 	Status        string     `json:"status" enum:"unknown,online,unreachable,auth_failed,tls_error,blocked,error"`
 	StatusMessage string     `json:"status_message"`
 	Version       string     `json:"version"`
-	ClusterName   string     `json:"cluster_name" doc:"Proxmox's own name for the cluster; empty for a single node"`
+	ClusterName   string     `json:"cluster_name" doc:"Proxmox's own name for the cluster, or vSphere's datacenters; empty for a single node or ESXi host"`
 	NodeCount     int32      `json:"node_count"`
 	NodesOnline   int32      `json:"nodes_online"`
 	GuestCount    int32      `json:"guest_count"`
@@ -63,8 +68,8 @@ type PVECluster struct {
 }
 
 func toPVECluster(c sqlc.PveCluster) PVECluster {
-	return PVECluster{
-		ID: c.ID.String(), WorkspaceID: c.WorkspaceID.String(), Name: c.Name, URL: c.Url,
+	out := PVECluster{
+		ID: c.ID.String(), WorkspaceID: c.WorkspaceID.String(), Kind: c.Kind, Name: c.Name, URL: c.Url,
 		TokenID: c.TokenID, Fingerprint: c.Fingerprint, TLSSkipVerify: c.TlsSkipVerify,
 		AllowInternal: c.AllowInternal, Description: c.Description, Favorite: c.Favorite,
 		TunnelID: optionalIDString(c.TunnelID),
@@ -74,6 +79,10 @@ func toPVECluster(c sqlc.PveCluster) PVECluster {
 		LastCheckedAt: c.LastCheckedAt, LastOnlineAt: c.LastOnlineAt,
 		CreatedAt: c.CreatedAt, UpdatedAt: c.UpdatedAt,
 	}
+	if c.Kind == kindVSphere {
+		out.Username, out.TokenID = c.TokenID, ""
+	}
+	return out
 }
 
 type PVEClusterOutput struct {
@@ -81,10 +90,12 @@ type PVEClusterOutput struct {
 }
 
 type PVEClusterBody struct {
+	Kind          string  `json:"kind,omitempty" enum:"proxmox,vsphere" doc:"The platform; proxmox when left out. Can't change once saved."`
 	Name          string  `json:"name" minLength:"1" maxLength:"100"`
-	URL           string  `json:"url" minLength:"1" maxLength:"500" doc:"Any node's address, like https://pve1.example.com:8006"`
-	TokenID       string  `json:"token_id" minLength:"1" maxLength:"300" doc:"user@realm!tokenname, or the whole user@realm!tokenname=secret"`
-	Secret        string  `json:"secret,omitempty" maxLength:"300" doc:"The token's secret. Blank on update keeps the saved one."`
+	URL           string  `json:"url" minLength:"1" maxLength:"500" doc:"Proxmox: any node's address, like https://pve1.example.com:8006. vSphere: the vCenter (or ESXi host) address."`
+	TokenID       string  `json:"token_id,omitempty" maxLength:"300" doc:"Proxmox: user@realm!tokenname, or the whole user@realm!tokenname=secret"`
+	Username      string  `json:"username,omitempty" maxLength:"300" doc:"vSphere: the user, like morche@vsphere.local"`
+	Secret        string  `json:"secret,omitempty" maxLength:"300" doc:"Proxmox: the token's secret. vSphere: the password. Blank on update keeps the saved one."`
 	Fingerprint   string  `json:"fingerprint,omitempty" maxLength:"200" doc:"Pin the certificate (SHA-256). Safer than skipping the check."`
 	TLSSkipVerify bool    `json:"tls_skip_verify,omitempty"`
 	AllowInternal bool    `json:"allow_internal,omitempty" doc:"Reach a private or loopback address. System admins only."`
@@ -168,6 +179,9 @@ func (h *pveHandler) tunnelDial(ws uuid.UUID, tunnelID *uuid.UUID) dbmon.Dialer 
 }
 
 func (h *pveHandler) savedClient(c sqlc.PveCluster) (*proxmox.Client, error) {
+	if c.Kind == kindVSphere {
+		return nil, errNotProxmox
+	}
 	secret, err := h.box.Open(c.SecretEnc)
 	if err != nil {
 		return nil, err
@@ -181,6 +195,9 @@ func pveStatus(err error) (string, string) {
 	var blocked *dbmon.BlockedError
 	if errors.As(err, &blocked) {
 		return dbmon.StatusBlocked, blocked.Error()
+	}
+	if vsphere.Owns(err) {
+		return vsphere.Classify(err)
 	}
 	return proxmox.Classify(err)
 }
@@ -213,6 +230,9 @@ func pveError(err error) error {
 		}
 		return huma.Error422UnprocessableEntity(api.Error())
 	}
+	if vsphere.Owns(err) {
+		return vsError(err)
+	}
 	var perm *proxmox.PermissionError
 	if errors.As(err, &perm) {
 		return huma.Error422UnprocessableEntity("Proxmox refused: " + perm.Error() + ". Give the API token the privilege on the cluster.")
@@ -243,6 +263,9 @@ func (h *pveHandler) withCluster(ctx context.Context, rawID string) (sqlc.PveClu
 		return c, nil, err
 	}
 	cl, err := h.savedClient(c)
+	if errors.Is(err, errNotProxmox) {
+		return c, nil, huma.Error422UnprocessableEntity("This is a VMware vSphere connection: that works on Proxmox only.")
+	}
 	if err != nil {
 		return c, nil, internalError(err)
 	}
@@ -254,13 +277,20 @@ func (h *pveHandler) resolveSecret(prev *sqlc.PveCluster, cleanURL, tokenID, sec
 	if secret != "" {
 		return secret, nil
 	}
+	noun := "the token's secret"
+	if prev != nil && prev.Kind == kindVSphere {
+		noun = "the password"
+	}
 	if prev == nil {
-		return "", fieldError("body.secret", "Enter the token's secret", "")
+		return "", fieldError("body.secret", "Enter "+noun, "")
 	}
 	if !sameDNSOrigin(prev.Url, cleanURL) {
-		return "", fieldError("body.secret", "The address changed: enter the secret again", "")
+		return "", fieldError("body.secret", "The address changed: enter "+noun+" again", "")
 	}
 	if prev.TokenID != tokenID {
+		if prev.Kind == kindVSphere {
+			return "", fieldError("body.secret", "The user changed: enter their password", "")
+		}
 		return "", fieldError("body.secret", "The token changed: enter its secret", "")
 	}
 	saved, err := h.box.Open(prev.SecretEnc)
@@ -281,19 +311,45 @@ func pveAllowInternal(p *principal, prev *sqlc.PveCluster, cleanURL string, want
 }
 
 type pveSaved struct {
-	url, tokenID, secret, fingerprint string
+	kind, url, tokenID, secret, fingerprint string
+}
+
+// kindOf is the platform a body is for: a saved connection keeps its own.
+func kindOf(prev *sqlc.PveCluster, b PVEClusterBody) (string, error) {
+	kind := cmpOr(b.Kind, kindProxmox)
+	if prev != nil {
+		if b.Kind != "" && b.Kind != prev.Kind {
+			return "", fieldError("body.kind", "The platform can't change: add a new connection instead", b.Kind)
+		}
+		kind = prev.Kind
+	}
+	return kind, nil
 }
 
 func (h *pveHandler) resolve(p *principal, prev *sqlc.PveCluster, b PVEClusterBody) (pveSaved, error) {
-	clean, err := cleanPVEURL(b.URL)
+	kind, err := kindOf(prev, b)
+	if err != nil {
+		return pveSaved{}, err
+	}
+	clean := ""
+	if kind == kindVSphere {
+		clean, err = cleanVSphereURL(b.URL)
+	} else {
+		clean, err = cleanPVEURL(b.URL)
+	}
 	if err != nil {
 		return pveSaved{}, err
 	}
 	if err := pveAllowInternal(p, prev, clean, b.AllowInternal); err != nil {
 		return pveSaved{}, err
 	}
-	id, secret, err := splitToken(b.TokenID, b.Secret)
-	if err != nil {
+	var id, secret string
+	if kind == kindVSphere {
+		id, secret = strings.TrimSpace(b.Username), b.Secret
+		if id == "" {
+			return pveSaved{}, fieldError("body.username", "Enter the user Morche logs in as", b.Username)
+		}
+	} else if id, secret, err = splitToken(b.TokenID, b.Secret); err != nil {
 		return pveSaved{}, err
 	}
 	secret, err = h.resolveSecret(prev, clean, id, secret)
@@ -306,7 +362,7 @@ func (h *pveHandler) resolve(p *principal, prev *sqlc.PveCluster, b PVEClusterBo
 			return pveSaved{}, fieldError("body.fingerprint", "Enter a SHA-256 fingerprint, like AB:CD:… (32 pairs)", b.Fingerprint)
 		}
 	}
-	return pveSaved{clean, id, secret, fp}, nil
+	return pveSaved{kind, clean, id, secret, fp}, nil
 }
 
 func (h *pveHandler) create(ctx context.Context, in *struct{ Body PVEClusterBody }) (*PVEClusterOutput, error) {
@@ -317,7 +373,7 @@ func (h *pveHandler) create(ctx context.Context, in *struct{ Body PVEClusterBody
 		return nil, err
 	}
 	if p.Access.WorkspaceLevel(ws) < auth.Owner {
-		return nil, huma.Error403Forbidden("You need Owner access to the workspace to connect a Proxmox cluster.")
+		return nil, huma.Error403Forbidden("You need Owner access to the workspace to connect a virtual machine platform.")
 	}
 	s, err := h.resolve(p, nil, b)
 	if err != nil {
@@ -328,13 +384,13 @@ func (h *pveHandler) create(ctx context.Context, in *struct{ Body PVEClusterBody
 		return nil, err
 	}
 	c, err := h.q.CreatePVECluster(ctx, sqlc.CreatePVEClusterParams{
-		WorkspaceID: ws, Name: strings.TrimSpace(b.Name), Url: s.url, TokenID: s.tokenID,
+		WorkspaceID: ws, Kind: s.kind, Name: strings.TrimSpace(b.Name), Url: s.url, TokenID: s.tokenID,
 		SecretEnc: h.box.Seal(s.secret), Fingerprint: s.fingerprint,
 		TlsSkipVerify: b.TLSSkipVerify && s.fingerprint == "", AllowInternal: b.AllowInternal,
 		Description: strings.TrimSpace(b.Description),
 	})
 	if isUniqueViolation(err) {
-		return nil, fieldError("body.name", "A cluster with this name already exists", b.Name)
+		return nil, fieldError("body.name", "A connection with this name already exists", b.Name)
 	}
 	if err != nil {
 		return nil, internalError(err)
@@ -351,16 +407,18 @@ func (h *pveHandler) create(ctx context.Context, in *struct{ Body PVEClusterBody
 // checkNow checks a cluster just saved, so it doesn't show "unknown" until
 // the monitor comes round.
 func (h *pveHandler) checkNow(ctx context.Context, c sqlc.PveCluster) sqlc.PveCluster {
-	cl, err := h.savedClient(c)
+	cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	info, checkErr, err := h.checkSaved(cctx, c)
 	if err != nil {
 		return c
 	}
-	cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
-	info, checkErr := cl.Check(cctx)
 	saved, err := h.record(ctx, c.ID, info, checkErr)
 	if err != nil {
 		return c
+	}
+	if checkErr == nil {
+		h.syncGuests(ctx, saved, true)
 	}
 	return saved
 }
@@ -390,7 +448,7 @@ func (h *pveHandler) update(ctx context.Context, in *struct {
 		Description: strings.TrimSpace(b.Description),
 	})
 	if isUniqueViolation(err) {
-		return nil, fieldError("body.name", "A cluster with this name already exists", b.Name)
+		return nil, fieldError("body.name", "A connection with this name already exists", b.Name)
 	}
 	if err != nil {
 		return nil, internalError(err)
@@ -405,8 +463,10 @@ func (h *pveHandler) update(ctx context.Context, in *struct {
 }
 
 type PVETestBody struct {
+	Kind          string  `json:"kind,omitempty" enum:"proxmox,vsphere"`
 	URL           string  `json:"url" minLength:"1" maxLength:"500"`
-	TokenID       string  `json:"token_id" minLength:"1" maxLength:"300"`
+	TokenID       string  `json:"token_id,omitempty" maxLength:"300"`
+	Username      string  `json:"username,omitempty" maxLength:"300"`
 	Secret        string  `json:"secret,omitempty" maxLength:"300"`
 	Fingerprint   string  `json:"fingerprint,omitempty" maxLength:"200"`
 	TLSSkipVerify bool    `json:"tls_skip_verify,omitempty"`
@@ -454,11 +514,11 @@ func (h *pveHandler) test(ctx context.Context, in *struct{ Body PVETestBody }) (
 			return nil, err
 		}
 		if p.Access.WorkspaceLevel(ws) < auth.Owner {
-			return nil, huma.Error403Forbidden("You need Owner access to the workspace to connect a Proxmox cluster.")
+			return nil, huma.Error403Forbidden("You need Owner access to the workspace to connect a virtual machine platform.")
 		}
 	}
 	s, err := h.resolve(p, prev, PVEClusterBody{
-		URL: b.URL, TokenID: b.TokenID, Secret: b.Secret, Fingerprint: b.Fingerprint,
+		Kind: b.Kind, URL: b.URL, TokenID: b.TokenID, Username: b.Username, Secret: b.Secret, Fingerprint: b.Fingerprint,
 		TLSSkipVerify: b.TLSSkipVerify, AllowInternal: b.AllowInternal,
 	})
 	if err != nil {
@@ -474,10 +534,17 @@ func (h *pveHandler) test(ctx context.Context, in *struct{ Body PVETestBody }) (
 	if strings.HasPrefix(s.url, "https://") {
 		out.Body.Fingerprint, _ = proxmox.PeekFingerprint(ctx, s.url, conn.dialer())
 	}
-	cl := pveClient(conn)
 	cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
-	info, checkErr := cl.Check(cctx)
+	var info proxmox.Info
+	var checkErr error
+	if s.kind == kindVSphere {
+		cl := vsClient(conn)
+		info, checkErr = vsCheck(cctx, cl)
+		cl.Close()
+	} else {
+		info, checkErr = pveClient(conn).Check(cctx)
+	}
 	out.Body.Status, out.Body.Message = pveStatus(checkErr)
 	out.Body.OK = checkErr == nil
 	out.Body.Version, out.Body.ClusterName = info.Version, info.ClusterName
@@ -509,7 +576,7 @@ func registerPVEClusters(api huma.API, h *pveHandler) {
 
 	huma.Register(api, huma.Operation{
 		OperationID: "list-pve-clusters", Method: http.MethodGet, Path: "/pve-clusters",
-		Summary: "List Proxmox clusters", Description: "Favourites first, then by name.", Tags: tags,
+		Summary: "List virtual machine platforms", Description: "Proxmox VE clusters and VMware vSphere connections; favourites first, then by name.", Tags: tags,
 	}, func(ctx context.Context, _ *struct{}) (*PVEClustersOutput, error) {
 		rows, err := h.listClusters(ctx)
 		if err != nil {
@@ -525,7 +592,7 @@ func registerPVEClusters(api huma.API, h *pveHandler) {
 
 	huma.Register(api, huma.Operation{
 		OperationID: "create-pve-cluster", Method: http.MethodPost, Path: "/pve-clusters",
-		Summary: "Connect a Proxmox cluster", Tags: tags, DefaultStatus: http.StatusCreated,
+		Summary: "Connect a Proxmox cluster or VMware vSphere", Tags: tags, DefaultStatus: http.StatusCreated,
 	}, h.create)
 
 	huma.Register(api, huma.Operation{
@@ -557,9 +624,11 @@ func registerPVEClusters(api huma.API, h *pveHandler) {
 		Description: "Morche forgets the connection and its token. Nothing on the cluster changes.",
 		Tags:        tags, DefaultStatus: http.StatusNoContent,
 	}, func(ctx context.Context, in *struct{ PVEClusterIDPath }) (*struct{}, error) {
-		if err := h.q.DeletePVECluster(ctx, uuid.MustParse(in.ID)); err != nil {
+		id := uuid.MustParse(in.ID)
+		if err := h.q.DeletePVECluster(ctx, id); err != nil {
 			return nil, internalError(err)
 		}
+		forgetVSphere(id)
 		return nil, nil
 	})
 

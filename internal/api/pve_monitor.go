@@ -71,20 +71,22 @@ func (m *pveMonitor) loop() {
 }
 
 func (m *pveMonitor) check(ctx context.Context, c sqlc.PveCluster) {
-	cl, err := m.h.savedClient(c)
+	cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	info, checkErr, err := m.h.checkSaved(cctx, c)
+	cancel()
 	if err != nil {
-		slog.Warn("background Proxmox check", "cluster", c.ID, "error", err)
+		slog.Warn("background VM platform check", "cluster", c.ID, "error", err)
 		return
 	}
-	cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
-	info, checkErr := cl.Check(cctx)
-	cancel()
 	saved, err := m.h.record(ctx, c.ID, info, checkErr)
 	if err != nil {
-		slog.Warn("record Proxmox check", "cluster", c.ID, "error", err)
+		slog.Warn("record VM platform check", "cluster", c.ID, "error", err)
 		return
 	}
-	m.alerts(ctx, saved, cl, checkErr)
+	if checkErr == nil {
+		m.h.syncGuests(ctx, saved, false)
+	}
+	m.alerts(ctx, saved, checkErr)
 }
 
 // rulesFor is the enabled Proxmox rules that cover a cluster.
@@ -124,7 +126,7 @@ type pveStorageUse struct {
 	pct  float64
 }
 
-func (m *pveMonitor) alerts(ctx context.Context, c sqlc.PveCluster, cl *proxmox.Client, checkErr error) {
+func (m *pveMonitor) alerts(ctx context.Context, c sqlc.PveCluster, checkErr error) {
 	engine := m.h.servers.alerts
 	if engine == nil {
 		return
@@ -147,7 +149,7 @@ func (m *pveMonitor) alerts(ctx context.Context, c sqlc.PveCluster, cl *proxmox.
 		return
 	}
 	cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
-	res, err := cl.Resources(cctx, "")
+	res, err := m.h.resources(cctx, c)
 	cancel()
 	if err != nil {
 		slog.Warn("alerts: Proxmox resources", "cluster", c.ID, "error", err)

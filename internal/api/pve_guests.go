@@ -35,12 +35,13 @@ type PVEGuestLink struct {
 	ServerStatus string `json:"server_status"`
 }
 
-// PVEGuest is a VM (qemu) or a container (lxc), as the cluster lists it.
+// PVEGuest is a VM (qemu), a container (lxc) or a vSphere machine (vmware;
+// node = its ESXi host, pool = its folder), as the platform lists it.
 type PVEGuest struct {
 	ClusterID   string        `json:"cluster_id" format:"uuid"`
 	ClusterName string        `json:"cluster_name"`
 	VMID        int           `json:"vmid"`
-	Kind        string        `json:"kind" enum:"qemu,lxc"`
+	Kind        string        `json:"kind" enum:"qemu,lxc,vmware"`
 	Name        string        `json:"name"`
 	Node        string        `json:"node"`
 	Status      string        `json:"status" doc:"running, stopped, paused (suspended) or unknown"`
@@ -59,6 +60,8 @@ type PVEGuest struct {
 	Lock        string        `json:"lock"`
 	Pool        string        `json:"pool"`
 	IPs         []string      `json:"ips" doc:"Addresses the guest agent (or the container) reports; empty when not known"`
+	OS          string        `json:"os,omitempty" doc:"vSphere: the guest's operating system"`
+	Tools       string        `json:"tools,omitempty" doc:"vSphere: VMware Tools (running, not running, not installed)"`
 	Link        *PVEGuestLink `json:"link,omitempty"`
 }
 
@@ -128,6 +131,9 @@ func (h *pveHandler) guestIPs(ctx context.Context, c sqlc.PveCluster, cl *proxmo
 
 // guestsOf lists a cluster's guests with their addresses and links.
 func (h *pveHandler) guestsOf(ctx context.Context, c sqlc.PveCluster) ([]PVEGuest, error) {
+	if c.Kind == kindVSphere {
+		return h.vsGuests(ctx, c)
+	}
 	cl, err := h.savedClient(c)
 	if err != nil {
 		return nil, err
@@ -1551,6 +1557,7 @@ func registerPVEGuests(api huma.API, h *pveHandler) {
 // PVEServerLink is the Proxmox machine a server is, as its page shows it.
 type PVEServerLink struct {
 	Linked      bool      `json:"linked"`
+	Kind        string    `json:"kind,omitempty" enum:"proxmox,vsphere"`
 	ClusterID   string    `json:"cluster_id,omitempty"`
 	ClusterName string    `json:"cluster_name,omitempty"`
 	VMID        int       `json:"vmid,omitempty"`
@@ -1577,6 +1584,24 @@ func (h *pveHandler) serverLink(ctx context.Context, rawID string) (*struct{ Bod
 	if lvl == auth.None {
 		return out, nil
 	}
+	if c, err := h.cluster(ctx, l.ClusterID.String()); err == nil && c.Kind == kindVSphere {
+		out.Body.Kind = kindVSphere
+		gs, err := h.vsGuests(ctx, c)
+		if err != nil {
+			_, msg := pveStatus(err)
+			out.Body.Problem = cmpOr(msg, "vSphere can't be reached")
+			return out, nil
+		}
+		for _, g := range gs {
+			if g.VMID == int(l.Vmid) {
+				out.Body.Guest = &g
+				return out, nil
+			}
+		}
+		out.Body.Problem = "The machine is no longer in vSphere"
+		return out, nil
+	}
+	out.Body.Kind = kindProxmox
 	c, cl, err := h.withCluster(ctx, l.ClusterID.String())
 	if err != nil {
 		return nil, err

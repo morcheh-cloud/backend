@@ -57,7 +57,7 @@ type PVENode struct {
 	ClusterID   string  `json:"cluster_id" format:"uuid"`
 	ClusterName string  `json:"cluster_name"`
 	Node        string  `json:"node"`
-	Status      string  `json:"status" enum:"online,offline,unknown"`
+	Status      string  `json:"status" enum:"online,offline,maintenance,unknown"`
 	CPU         float64 `json:"cpu"`
 	MaxCPU      int     `json:"max_cpu"`
 	Mem         int64   `json:"mem"`
@@ -67,6 +67,8 @@ type PVENode struct {
 	Uptime      int64   `json:"uptime"`
 	Guests      int     `json:"guests"`
 	Running     int     `json:"running"`
+	Product     string  `json:"product,omitempty" doc:"vSphere: the ESXi version"`
+	Group       string  `json:"group,omitempty" doc:"vSphere: the cluster the host is in"`
 }
 
 // PVEStorage is one storage as a node sees it (a shared one shows on each).
@@ -81,6 +83,7 @@ type PVEStorage struct {
 	Status      string   `json:"status"`
 	Used        int64    `json:"used"`
 	Total       int64    `json:"total"`
+	Hosts       []string `json:"hosts,omitempty" doc:"vSphere: the hosts that mount the datastore"`
 }
 
 type PVEInfrastructureOutput struct {
@@ -103,6 +106,9 @@ func splitContent(s string) []string {
 }
 
 func (h *pveHandler) infraOf(ctx context.Context, c sqlc.PveCluster) ([]PVENode, []PVEStorage, error) {
+	if c.Kind == kindVSphere {
+		return h.vsInfra(ctx, c)
+	}
 	cl, err := h.savedClient(c)
 	if err != nil {
 		return nil, nil, err

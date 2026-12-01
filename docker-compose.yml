@@ -337,6 +337,16 @@ services:
     ports:
       - "127.0.0.1:8091:8091"
 
+  # VMware vSphere simulator (vcsim, VMware's own): a fake vCenter for
+  # trying the vSphere pages' writes (power, snapshots) safely. Connect it
+  # in the panel as https://127.0.0.1:8989 with any user and password (it
+  # takes every login), skip the certificate check, allow a private address.
+  test-vcenter:
+    image: vmware/vcsim:v0.56.2
+    command: ["-l", "0.0.0.0:8989", "-cluster", "1", "-host", "3", "-vm", "4", "-ds", "2"]
+    ports:
+      - "127.0.0.1:8989:8989"
+
   # VPN & tunnels fixture (dev/test-vpn): a gateway with WireGuard, OpenVPN,
   # ocserv (AnyConnect), SOCKS5 and an HTTP proxy in front of a private
   # network; test-vpn-target (10.77.0.10:22, ant / colony) is only reachable
