@@ -352,15 +352,25 @@ func (h *pveHandler) resolve(p *principal, prev *sqlc.PveCluster, b PVEClusterBo
 	} else if id, secret, err = splitToken(b.TokenID, b.Secret); err != nil {
 		return pveSaved{}, err
 	}
-	secret, err = h.resolveSecret(prev, clean, id, secret)
-	if err != nil {
-		return pveSaved{}, err
-	}
 	fp := ""
 	if strings.TrimSpace(b.Fingerprint) != "" {
 		if fp = proxmox.NormalizeFingerprint(b.Fingerprint); fp == "" {
 			return pveSaved{}, fieldError("body.fingerprint", "Enter a SHA-256 fingerprint, like AB:CD:… (32 pairs)", b.Fingerprint)
 		}
+	}
+	if secret == "" && prev != nil && !keepsTransport(prev, fp, b.TLSSkipVerify && fp == "", parseOptionalID(b.TunnelID)) {
+		// The saved secret only goes out over a connection as strict as the
+		// one it was saved for: a new pin, a skipped check or another
+		// tunnel needs it typed again.
+		noun := "the token's secret"
+		if prev.Kind == kindVSphere {
+			noun = "the password"
+		}
+		return pveSaved{}, fieldError("body.secret", "The connection's security changed: enter "+noun+" again", "")
+	}
+	secret, err = h.resolveSecret(prev, clean, id, secret)
+	if err != nil {
+		return pveSaved{}, err
 	}
 	return pveSaved{kind, clean, id, secret, fp}, nil
 }
@@ -661,4 +671,18 @@ func registerPVEClusters(api huma.API, h *pveHandler) {
 		}
 		return &PVEClusterOutput{Body: toPVECluster(h.checkNow(ctx, c))}, nil
 	})
+}
+
+// keepsTransport says new connection settings are at least as strict as the
+// saved ones: the same pinned certificate (or a pin where there was none
+// and the check wasn't skipped), no newly skipped check, the same tunnel.
+func keepsTransport(prev *sqlc.PveCluster, fp string, skip bool, tunnel *uuid.UUID) bool {
+	if !sameID(tunnel, prev.TunnelID) {
+		return false
+	}
+	if prev.Fingerprint != "" {
+		return fp == prev.Fingerprint
+	}
+	// A new pin is stricter than either; only newly skipping the check isn't.
+	return !skip || prev.TlsSkipVerify
 }

@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/coder/websocket"
 	"github.com/danielgtaylor/huma/v2"
@@ -27,22 +28,41 @@ import (
 // ESXi host that runs it, opened with a one-time ticket. As with Proxmox the
 // browser only ever reaches Morche's relay; the ticket stays here.
 
-// webmksURL is where the ticket opens the screen.
-func webmksURL(c sqlc.PveCluster, t vsphere.Ticket) (string, error) {
-	if strings.HasPrefix(t.URL, "wss://") {
-		return t.URL, nil
-	}
+// webmksURL is where the ticket opens the screen. vSphere names the host,
+// but the relay only dials what the connection already knows: the saved
+// address, or an ESXi host in its inventory, on port 443 (or the saved
+// address's own port). Anything else is refused, so a ticket can't point
+// Morche's dialer (with its private-address and tunnel allowances)
+// elsewhere.
+func webmksURL(c sqlc.PveCluster, t vsphere.Ticket, hosts []string) (string, error) {
 	base, err := url.Parse(c.Url)
 	if err != nil {
 		return "", err
 	}
-	host := t.Host
+	host, port := t.Host, t.Port
+	if u, err := url.Parse(t.URL); err == nil && u.Scheme == "wss" && u.Host != "" {
+		host = u.Hostname()
+		if p, err := strconv.Atoi(u.Port()); err == nil {
+			port = p
+		}
+	}
 	if host == "" {
 		host = base.Hostname()
 	}
-	port := t.Port
 	if port == 0 {
 		port = 443
+	}
+	known := strings.EqualFold(host, base.Hostname())
+	for _, h := range hosts {
+		if strings.EqualFold(h, host) {
+			known = true
+		}
+	}
+	if !known {
+		return "", errors.New("vSphere pointed the console at a host this connection doesn't list")
+	}
+	if port != 443 && strconv.Itoa(port) != base.Port() {
+		return "", errors.New("vSphere pointed the console at an unexpected port")
 	}
 	return "wss://" + net.JoinHostPort(host, strconv.Itoa(port)) + "/ticket/" + url.PathEscape(t.Ticket), nil
 }
@@ -82,7 +102,13 @@ func webmksTLS(c sqlc.PveCluster, target string, t vsphere.Ticket) *tls.Config {
 }
 
 func (h *pveHandler) dialWebMKS(ctx context.Context, c sqlc.PveCluster, t vsphere.Ticket) (*websocket.Conn, error) {
-	target, err := webmksURL(c, t)
+	hosts := []string{}
+	if inv, err := h.vsInventory(ctx, c, time.Minute); err == nil {
+		for _, x := range inv.Hosts {
+			hosts = append(hosts, x.Name)
+		}
+	}
+	target, err := webmksURL(c, t, hosts)
 	if err != nil {
 		return nil, err
 	}
@@ -95,8 +121,14 @@ func (h *pveHandler) dialWebMKS(ctx context.Context, c sqlc.PveCluster, t vspher
 	}
 	conn, _, err := websocket.Dial(ctx, target, &websocket.DialOptions{HTTPClient: hc, Subprotocols: []string{"binary"}})
 	if err != nil {
-		_, msg := pveStatus(err)
-		return nil, errors.New(cmpOr(msg, err.Error()))
+		// The status only, never the raw dial error.
+		st, _ := pveStatus(err)
+		msg := map[string]string{
+			"unreachable": "the host can't be reached from Morche",
+			"tls_error":   "the host's certificate isn't the one vSphere named",
+			"blocked":     "the host's address isn't allowed",
+		}[st]
+		return nil, errors.New(cmpOr(msg, "the host refused the console"))
 	}
 	return conn, nil
 }
