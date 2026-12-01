@@ -52,7 +52,7 @@ func TestSavedSecretNeedsSameTransport(t *testing.T) {
 		{"pin changed", pinned, "BB", false, nil, false},
 		{"check kept", checked, "", false, nil, true},
 		{"check now skipped", checked, "", true, nil, false},
-		{"pin added", checked, "AA", false, nil, true},
+		{"pin added over a CA check", checked, "AA", false, nil, false},
 		{"still skipped", skipped, "", true, nil, true},
 		{"tunnel added", checked, "", false, &tun, false},
 		{"skip replaced by a pin", skipped, "AA", false, nil, true},

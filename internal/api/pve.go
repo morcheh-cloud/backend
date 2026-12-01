@@ -674,15 +674,16 @@ func registerPVEClusters(api huma.API, h *pveHandler) {
 }
 
 // keepsTransport says new connection settings are at least as strict as the
-// saved ones: the same pinned certificate (or a pin where there was none
-// and the check wasn't skipped), no newly skipped check, the same tunnel.
+// saved ones, so the saved secret may go out over them: the same tunnel, and
+// the same certificate check. A pin replaces the CA check, so a new or
+// changed pin counts as a change, unless the saved connection skipped the
+// check (anything is at least as strict as that).
 func keepsTransport(prev *sqlc.PveCluster, fp string, skip bool, tunnel *uuid.UUID) bool {
 	if !sameID(tunnel, prev.TunnelID) {
 		return false
 	}
-	if prev.Fingerprint != "" {
-		return fp == prev.Fingerprint
+	if prev.TlsSkipVerify {
+		return true
 	}
-	// A new pin is stricter than either; only newly skipping the check isn't.
-	return !skip || prev.TlsSkipVerify
+	return !skip && fp == prev.Fingerprint
 }
