@@ -283,6 +283,9 @@ func handshakeStatus(err error) (status, message string) {
 // OpenSSH runs cmd.exe, where it fails and we fall back to `ver`.
 const unixScript = `uname -s; uname -r; uname -m; uname -n; echo ---; cat /etc/os-release 2>/dev/null || sw_vers 2>/dev/null; true`
 
+// DetectOS reads the OS of a server over an open connection.
+func DetectOS(client *ssh.Client) (OS, error) { return detectOS(client) }
+
 func detectOS(client *ssh.Client) (OS, error) {
 	out, err := run(client, unixScript)
 	if err == nil {

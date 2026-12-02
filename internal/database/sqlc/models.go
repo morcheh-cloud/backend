@@ -1569,6 +1569,7 @@ type Server struct {
 	MorcheHost     bool       `json:"morche_host"`
 	SetupPublicKey string     `json:"setup_public_key"`
 	TunnelID       *uuid.UUID `json:"tunnel_id"`
+	KeepConnected  bool       `json:"keep_connected"`
 }
 
 type ServerCheckBucket struct {

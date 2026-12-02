@@ -1049,6 +1049,7 @@ type Querier interface {
 	SetScriptRunJob(ctx context.Context, arg SetScriptRunJobParams) error
 	SetSecuritySettings(ctx context.Context, arg SetSecuritySettingsParams) (AppSetting, error)
 	SetServerFavorite(ctx context.Context, arg SetServerFavoriteParams) (Server, error)
+	SetServerKeepConnected(ctx context.Context, arg SetServerKeepConnectedParams) (Server, error)
 	// After a sign-in: the login that worked, the host key it saw.
 	SetServerLogin(ctx context.Context, arg SetServerLoginParams) (Server, error)
 	// Pinning isn't an edit: it keeps who changed it last and when.

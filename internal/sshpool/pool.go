@@ -1,6 +1,7 @@
 // Package sshpool keeps one SSH connection per server open while something
 // uses it, so terminals and file operations share a login instead of
-// connecting for every request.
+// connecting for every request. A server can also be kept connected all the
+// time (Keep), which the status monitor does for servers with keep_connected.
 package sshpool
 
 import (
@@ -63,6 +64,10 @@ type Pool struct {
 	mu      sync.Mutex
 	conns   map[string]*Conn
 	dialing map[string]*dial
+	// Servers whose connection stays open even when idle, until this time.
+	// A lease the monitor renews, so a deleted server or one switched off
+	// falls back to the idle timeout on its own.
+	keep map[string]time.Time
 }
 
 type dial struct {
@@ -73,7 +78,7 @@ type dial struct {
 }
 
 func New() *Pool {
-	p := &Pool{conns: map[string]*Conn{}, dialing: map[string]*dial{}}
+	p := &Pool{conns: map[string]*Conn{}, dialing: map[string]*dial{}, keep: map[string]time.Time{}}
 	go p.reap()
 	return p
 }
@@ -135,6 +140,30 @@ func (p *Pool) Get(ctx context.Context, id, version string, dialFn DialFunc) (*C
 	}
 }
 
+// Keep holds the server's connection open, idle or not, until the given
+// time; a zero time lets it close after the idle timeout again.
+func (p *Pool) Keep(id string, until time.Time) {
+	p.mu.Lock()
+	if until.IsZero() {
+		delete(p.keep, id)
+	} else {
+		p.keep[id] = until
+	}
+	p.mu.Unlock()
+}
+
+// Peek returns the server's open connection for these settings, or nil;
+// it never dials.
+func (p *Pool) Peek(id, version string) *Conn {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	c := p.conns[id]
+	if c == nil || c.version != version || c.closed() {
+		return nil
+	}
+	return c
+}
+
 // Drop closes the server's connection, e.g. after the server is deleted.
 func (p *Pool) Drop(id string) {
 	p.mu.Lock()
@@ -149,7 +178,16 @@ func (p *Pool) Drop(id string) {
 func (p *Pool) reap() {
 	for range time.Tick(time.Minute) {
 		p.mu.Lock()
+		now := time.Now()
+		for id, until := range p.keep {
+			if now.After(until) {
+				delete(p.keep, id)
+			}
+		}
 		for id, c := range p.conns {
+			if _, kept := p.keep[id]; kept {
+				continue
+			}
 			c.mu.Lock()
 			idle := c.refs == 0 && time.Since(c.lastUsed) > idleTimeout
 			c.mu.Unlock()
@@ -215,6 +253,32 @@ func (c *Conn) retireLocked() {
 	c.mu.Unlock()
 	if refs == 0 {
 		go c.Client.Close()
+	}
+}
+
+// Ping sends a keepalive and waits for the answer: the round trip proves
+// the server and the link are alive. A connection that doesn't answer in
+// time is closed (it would only hang the next command).
+func (c *Conn) Ping(timeout time.Duration) (time.Duration, error) {
+	start := time.Now()
+	res := make(chan error, 1)
+	go func() {
+		// OpenSSH answers "failure" to unknown requests: any answer will do.
+		_, _, err := c.Client.SendRequest("keepalive@openssh.com", true, nil)
+		res <- err
+	}()
+	select {
+	case err := <-res:
+		if err != nil {
+			c.Client.Close()
+			return 0, err
+		}
+		return time.Since(start), nil
+	case <-time.After(timeout):
+		c.Client.Close()
+		return 0, errors.New("the server stopped answering on its SSH connection")
+	case <-c.done:
+		return 0, net.ErrClosed
 	}
 }
 

@@ -341,7 +341,7 @@ func (q *Queries) SetPVEClusterTunnel(ctx context.Context, arg SetPVEClusterTunn
 }
 
 const setServerTunnel = `-- name: SetServerTunnel :one
-UPDATE servers SET tunnel_id = $1, updated_at = now() WHERE id = $2 RETURNING id, folder_id, name, host, port, username, auth_method, password_enc, private_key_enc, passphrase_enc, host_key, description, tags, favorite, status, status_message, latency_ms, os_family, os_id, os_name, os_version, kernel, arch, hostname, last_checked_at, last_seen_at, created_at, updated_at, workspace_id, morche_host, setup_public_key, tunnel_id
+UPDATE servers SET tunnel_id = $1, updated_at = now() WHERE id = $2 RETURNING id, folder_id, name, host, port, username, auth_method, password_enc, private_key_enc, passphrase_enc, host_key, description, tags, favorite, status, status_message, latency_ms, os_family, os_id, os_name, os_version, kernel, arch, hostname, last_checked_at, last_seen_at, created_at, updated_at, workspace_id, morche_host, setup_public_key, tunnel_id, keep_connected
 `
 
 type SetServerTunnelParams struct {
@@ -385,6 +385,7 @@ func (q *Queries) SetServerTunnel(ctx context.Context, arg SetServerTunnelParams
 		&i.MorcheHost,
 		&i.SetupPublicKey,
 		&i.TunnelID,
+		&i.KeepConnected,
 	)
 	return i, err
 }

@@ -209,3 +209,8 @@ UPDATE servers SET
     updated_at = now()
 WHERE id = @id
 RETURNING *;
+
+-- name: SetServerKeepConnected :one
+UPDATE servers SET keep_connected = @keep_connected, updated_at = now()
+WHERE id = @id
+RETURNING *;

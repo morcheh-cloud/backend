@@ -54,7 +54,8 @@ type Server struct {
 	Favorite           bool       `json:"favorite"`
 	Status             string     `json:"status" enum:"unknown,online,unreachable,auth_failed,host_key_mismatch,error,needs_login" doc:"Result of the last connection check; needs_login = waiting for someone to sign in once (the machine Morche runs on)"`
 	StatusMessage      string     `json:"status_message" doc:"Human-readable detail for the status"`
-	LatencyMs          *int32     `json:"latency_ms" nullable:"true" doc:"Time to connect and finish the SSH handshake on the last successful check"`
+	LatencyMs          *int32     `json:"latency_ms" nullable:"true" doc:"Last successful check: the round trip of a keepalive on Morche's open connection, or (no connection open) the time to connect and finish the SSH handshake"`
+	KeepConnected      bool       `json:"keep_connected" doc:"Morche keeps one SSH connection open to it all the time and reads its status from that connection, instead of logging in again for every check"`
 	OS                 ServerOS   `json:"os"`
 	Hostname           string     `json:"hostname" doc:"The server's own hostname, as reported by uname"`
 	LastCheckedAt      *time.Time `json:"last_checked_at" nullable:"true"`
@@ -96,6 +97,7 @@ func toServer(s sqlc.Server) Server {
 			Kernel: s.Kernel, Arch: s.Arch,
 		},
 		Hostname:       s.Hostname,
+		KeepConnected:  s.KeepConnected,
 		LastCheckedAt:  s.LastCheckedAt,
 		LastSeenAt:     s.LastSeenAt,
 		CreatedAt:      s.CreatedAt,
@@ -125,23 +127,24 @@ type AffectedOutput struct {
 
 // Connection is everything needed to open an SSH session.
 type Connection struct {
-	Host       string `json:"host" minLength:"1" maxLength:"253" doc:"IP address or DNS name" example:"10.0.0.12"`
-	Port       int32  `json:"port,omitempty" minimum:"1" maximum:"65535" default:"22"`
-	Username   string `json:"username" minLength:"1" maxLength:"64" example:"root"`
-	AuthMethod string `json:"auth_method" enum:"password,private_key"`
-	Password   string `json:"password,omitempty" maxLength:"1024" doc:"For auth_method=password. On update, leave out to keep the stored one"`
-	PrivateKey string `json:"private_key,omitempty" maxLength:"16384" doc:"PEM or OpenSSH private key, for auth_method=private_key. On update, leave out to keep the stored one"`
-	Passphrase string `json:"passphrase,omitempty" maxLength:"1024" doc:"Passphrase of an encrypted private key"`
+	Host       string  `json:"host" minLength:"1" maxLength:"253" doc:"IP address or DNS name" example:"10.0.0.12"`
+	Port       int32   `json:"port,omitempty" minimum:"1" maximum:"65535" default:"22"`
+	Username   string  `json:"username" minLength:"1" maxLength:"64" example:"root"`
+	AuthMethod string  `json:"auth_method" enum:"password,private_key"`
+	Password   string  `json:"password,omitempty" maxLength:"1024" doc:"For auth_method=password. On update, leave out to keep the stored one"`
+	PrivateKey string  `json:"private_key,omitempty" maxLength:"16384" doc:"PEM or OpenSSH private key, for auth_method=private_key. On update, leave out to keep the stored one"`
+	Passphrase string  `json:"passphrase,omitempty" maxLength:"1024" doc:"Passphrase of an encrypted private key"`
 	TunnelID   *string `json:"tunnel_id,omitempty" format:"uuid" nullable:"true" doc:"Reach it through this tunnel (VPN, proxy or jump host); leave out or null for directly"`
 }
 
 type ServerBody struct {
 	Name string `json:"name" minLength:"1" maxLength:"64" example:"web-01"`
 	Connection
-	FolderID    *string  `json:"folder_id,omitempty" format:"uuid" nullable:"true" doc:"Leave out or null for no folder"`
-	Description string   `json:"description,omitempty" maxLength:"500"`
-	Tags        []string `json:"tags,omitempty" maxItems:"20" doc:"Lowercase letters, digits and . _ - : /; at most 32 characters each"`
-	Favorite    bool     `json:"favorite,omitempty"`
+	FolderID      *string  `json:"folder_id,omitempty" format:"uuid" nullable:"true" doc:"Leave out or null for no folder"`
+	Description   string   `json:"description,omitempty" maxLength:"500"`
+	Tags          []string `json:"tags,omitempty" maxItems:"20" doc:"Lowercase letters, digits and . _ - : /; at most 32 characters each"`
+	Favorite      bool     `json:"favorite,omitempty"`
+	KeepConnected *bool    `json:"keep_connected,omitempty" doc:"Keep one SSH connection open all the time (status from keepalives on it, no new login for every check). Leave out for on (new servers) or unchanged (update)"`
 }
 
 type ServerIDPath struct {
@@ -293,6 +296,8 @@ type serverHandler struct {
 	alerts *alertEngine
 	// The tunnels servers can be reached through.
 	tunnels *tunnelHandler
+	// What the checks learned about each server's kept connection.
+	links serverLinks
 }
 
 // dropTunnelConns closes the pooled connections of the servers that go
@@ -311,7 +316,9 @@ func (h *serverHandler) dropTunnelConns(ctx context.Context, tunnelID uuid.UUID)
 func (h *serverHandler) forget(ids []uuid.UUID) {
 	for _, id := range ids {
 		h.terms.KillServer(id.String())
+		h.pool.Keep(id.String(), time.Time{})
 		h.pool.Drop(id.String())
+		h.links.forget(id)
 		h.docker.drop(id.String())
 		h.diskUsages.drop(id.String())
 	}
@@ -790,6 +797,11 @@ func (h *serverHandler) create(ctx context.Context, in *struct{ Body ServerBody 
 			return nil, internalError(err)
 		}
 	}
+	if b.KeepConnected != nil && !*b.KeepConnected {
+		if s, err = h.q.SetServerKeepConnected(ctx, sqlc.SetServerKeepConnectedParams{ID: s.ID, KeepConnected: false}); err != nil {
+			return nil, internalError(err)
+		}
+	}
 	return &ServerOutput{Body: toServer(s)}, nil
 }
 
@@ -882,6 +894,15 @@ func (h *serverHandler) update(ctx context.Context, in *struct {
 		}
 		h.pool.Drop(s.ID.String())
 	}
+	if b.KeepConnected != nil && *b.KeepConnected != s.KeepConnected {
+		if s, err = h.q.SetServerKeepConnected(ctx, sqlc.SetServerKeepConnectedParams{ID: s.ID, KeepConnected: *b.KeepConnected}); err != nil {
+			return nil, internalError(err)
+		}
+		if !s.KeepConnected {
+			// Back to closing when idle; a terminal still on it keeps it.
+			h.pool.Keep(s.ID.String(), time.Time{})
+		}
+	}
 	return &ServerOutput{Body: toServer(s)}, nil
 }
 
@@ -939,6 +960,11 @@ func (h *serverHandler) duplicate(ctx context.Context, in *ServerIDPath) (*Serve
 				return nil, internalError(err)
 			}
 		}
+		if !src.KeepConnected {
+			if s, err = h.q.SetServerKeepConnected(ctx, sqlc.SetServerKeepConnectedParams{ID: s.ID, KeepConnected: false}); err != nil {
+				return nil, internalError(err)
+			}
+		}
 		return &ServerOutput{Body: toServer(s)}, nil
 	}
 	return nil, huma.Error409Conflict("too many copies of this server already exist")
@@ -969,12 +995,17 @@ func (h *serverHandler) target(s sqlc.Server) (sshprobe.Target, error) {
 	return t, nil
 }
 
+// check checks a server's connection now and records the result (a person
+// asked: the OS is read again too).
 func (h *serverHandler) check(ctx context.Context, s sqlc.Server) (sqlc.Server, error) {
-	t, err := h.target(s)
+	return h.checkWith(ctx, s, true)
+}
+
+func (h *serverHandler) checkWith(ctx context.Context, s sqlc.Server, readOS bool) (sqlc.Server, error) {
+	res, err := h.probe(ctx, s, readOS)
 	if err != nil {
 		return s, internalError(err)
 	}
-	res := sshprobe.Probe(ctx, t)
 
 	params := sqlc.RecordServerCheckParams{
 		ID:            s.ID,
@@ -1007,6 +1038,10 @@ func (h *serverHandler) check(ctx context.Context, s sqlc.Server) (sqlc.Server, 
 		return s, internalError(err)
 	}
 	h.recordCheckHistory(context.WithoutCancel(ctx), s, res)
+	if res.Status == sshprobe.StatusOnline {
+		// Reached again (a manual Check too): the monitor stops backing off.
+		h.links.after(checked, res.Status, 0)
+	}
 	return checked, nil
 }
 

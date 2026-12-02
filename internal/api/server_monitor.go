@@ -12,7 +12,9 @@ import (
 )
 
 // serverMonitor re-checks every server's connection in the background, so a
-// status doesn't stay "online" after the server went away.
+// status doesn't stay "online" after the server went away. Servers with
+// keep_connected are checked with a keepalive on their open connection (see
+// server_link.go); one that can't be reached is retried less and less often.
 type serverMonitor struct {
 	h     *serverHandler
 	every time.Duration
@@ -40,8 +42,10 @@ func (m *serverMonitor) loop() {
 			slog.Warn("list servers due for check", "error", err)
 			continue
 		}
+		now := time.Now()
 		for _, s := range due {
-			if !m.claim(s.ID) {
+			m.lease(s)
+			if m.h.links.waiting(s, now) || !m.claim(s.ID) {
 				continue
 			}
 			sem <- struct{}{}
@@ -49,11 +53,23 @@ func (m *serverMonitor) loop() {
 				defer func() { <-sem; m.unclaim(s.ID) }()
 				ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 				defer cancel()
-				if _, err := m.h.check(ctx, s); err != nil {
+				checked, err := m.h.checkWith(ctx, s, false)
+				if err != nil {
 					slog.Warn("background server check", "server", s.ID, "error", err)
+					return
 				}
+				m.h.links.after(checked, checked.Status, m.every)
 			}(s)
 		}
+	}
+}
+
+// lease keeps a server's connection open past the idle timeout for a few
+// rounds; renewed every round, so it lapses by itself once the server is
+// deleted or keep_connected is switched off.
+func (m *serverMonitor) lease(s sqlc.Server) {
+	if s.KeepConnected {
+		m.h.pool.Keep(s.ID.String(), time.Now().Add(4*m.every+time.Minute))
 	}
 }
 
