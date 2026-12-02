@@ -322,7 +322,7 @@ type DockerFleetServer struct {
 	Address     string `json:"address" doc:"The server's host"`
 	OSID        string `json:"os_id,omitempty" doc:"os-release ID, for its logo"`
 	Status      string `json:"status" doc:"The server's own status"`
-	State       string `json:"state" enum:"ready,not-installed,stopped,no-access,error,offline" doc:"The engine's; offline = the server isn't reachable"`
+	State       string `json:"state" enum:"ready,not-installed,stopped,no-access,error,offline,checking" doc:"The engine's; offline = the server isn't reachable, checking = not read yet (ask again shortly)"`
 	Message     string `json:"message,omitempty"`
 	Running     int    `json:"running"`
 	Total       int    `json:"total"`
@@ -1656,7 +1656,7 @@ func registerDocker(api huma.API, h *serverHandler) {
 		Method:      http.MethodGet,
 		Path:        "/docker/containers",
 		Summary:     "Containers on every server of the workspace",
-		Description: "Asks each online server this person can see (8 at a time); `servers` says how each one went, so a server without Docker doesn't fail the list.",
+		Description: "Asks each online server this person can see (8 at a time, each answer kept a few seconds); waits at most 1.5 s, then a slow server shows its last answer, or `checking` before its first. `servers` says how each one went, so a server without Docker doesn't fail the list.",
 		Tags:        tags,
 	}, func(ctx context.Context, _ *struct{}) (*struct{ Body DockerFleet }, error) {
 		sc := principalOf(ctx).scope()
@@ -1680,8 +1680,12 @@ func registerDocker(api huma.API, h *serverHandler) {
 		}
 		out := &struct{ Body DockerFleet }{DockerFleet{Servers: make([]DockerFleetServer, len(rows)), Containers: []DockerContainer{}}}
 		lists := make([][]DockerContainer, len(rows))
-		sem := make(chan struct{}, 8)
-		var wg sync.WaitGroup
+		// Each engine is read in the background (deduplicated, its own
+		// deadline); the list waits only dockerFleetWait for them, then
+		// shows a slow server's last answer, or `checking` before its first.
+		deadline := time.NewTimer(dockerFleetWait)
+		defer deadline.Stop()
+		waits := make([]<-chan struct{}, len(rows))
 		for i, r := range rows {
 			s := r.Server
 			id := s.ID.String()
@@ -1699,85 +1703,184 @@ func registerDocker(api huma.API, h *serverHandler) {
 				fs.State, fs.Message = "offline", "The server isn't reachable"
 				continue
 			}
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				sem <- struct{}{}
-				defer func() { <-sem }()
-				cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-				defer cancel()
-				err := h.withConn(cctx, id, func(c *sshpool.Conn) error {
-					e, err := h.engine(cctx, id, c)
-					if err != nil {
-						return err
-					}
-					cs, err := e.client.Containers(cctx)
-					if err != nil {
-						return err
-					}
-					projects := map[string]bool{}
-					for _, c := range cs {
-						dc := toDockerContainer(id, c)
-						lists[i] = append(lists[i], dc)
-						fs.Total++
-						switch c.State {
-						case "running":
-							fs.Running++
-						case "paused":
-							fs.Paused++
-						case "restarting":
-							fs.Restarting++
-						default:
-							fs.Stopped++
-							if c.State == "dead" || dockerExitFailed(c.Status) {
-								fs.Failed++
-							}
-						}
-						switch dc.Health {
-						case "healthy":
-							fs.Healthy++
-						case "unhealthy":
-							fs.Unhealthy++
-						case "starting":
-							fs.Starting++
-						}
-						if dc.Project != "" {
-							projects[dc.Project] = true
-						}
-					}
-					fs.Projects = len(projects)
-					fs.Via = e.via
-					if info, err := e.client.Info(cctx); err == nil {
-						fs.Images, fs.CPUs, fs.Memory = info.Images, info.NCPU, info.MemTotal
-						fs.Version = info.ServerVersion
-					}
-					if v, err := e.client.Version(cctx); err == nil {
-						fs.Version = v.Version
-						for _, comp := range v.Components {
-							if strings.Contains(strings.ToLower(comp.Name), "podman") {
-								fs.Podman = true
-							}
-						}
-					}
-					return nil
-				})
-				var un *dockerUnavailable
-				switch {
-				case err == nil:
-					fs.State = dockerReady
-				case errors.As(err, &un):
-					fs.State, fs.Message = un.state, un.message
-				default:
-					fs.State, fs.Message = "offline", dockerProblemText(dockerProblem(err))
-				}
-			}()
+			waits[i] = dockerFleet.refresh(id, h.readFleetEngine)
 		}
-		wg.Wait()
+		expired := false
+		for i, w := range waits {
+			if w == nil {
+				continue
+			}
+			if !expired {
+				select {
+				case <-w:
+				case <-deadline.C:
+					// Spent: the rest only take what is already there.
+					expired = true
+				}
+			}
+			fs := &out.Body.Servers[i]
+			e, ok := dockerFleet.get(fs.ServerID)
+			if !ok {
+				fs.State, fs.Message = dockerChecking, "Still reading this server's engine"
+				continue
+			}
+			copyFleetEngine(fs, &e.server)
+			lists[i] = e.containers
+		}
 		for _, l := range lists {
 			out.Body.Containers = append(out.Body.Containers, l...)
 		}
 		return out, nil
 	})
+}
+
+// dockerChecking = the engine hasn't answered the fleet list yet.
+const dockerChecking = "checking"
+
+// How long the fleet list waits for engines before answering with what it
+// has, and how old an answer may be before it's read again.
+const (
+	dockerFleetWait  = 1500 * time.Millisecond
+	dockerFleetFresh = 3 * time.Second
+)
+
+type fleetEntry struct {
+	at         time.Time
+	server     DockerFleetServer // only the engine's fields
+	containers []DockerContainer
+}
+
+// fleetCache keeps each server's last fleet answer, so a slow or hung
+// server never holds up the list, and reads one server at a time.
+type fleetCache struct {
+	mu       sync.Mutex
+	entries  map[string]fleetEntry
+	inflight map[string]chan struct{}
+	sem      chan struct{}
+}
+
+var dockerFleet = &fleetCache{
+	entries:  map[string]fleetEntry{},
+	inflight: map[string]chan struct{}{},
+	sem:      make(chan struct{}, 8),
+}
+
+func (c *fleetCache) get(id string) (fleetEntry, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	e, ok := c.entries[id]
+	return e, ok
+}
+
+// refresh starts reading the server unless its answer is fresh or a read is
+// already under way; the channel closes when the entry is current.
+func (c *fleetCache) refresh(id string, read func(context.Context, string) (DockerFleetServer, []DockerContainer)) <-chan struct{} {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if ch, ok := c.inflight[id]; ok {
+		return ch
+	}
+	if e, ok := c.entries[id]; ok && time.Since(e.at) < dockerFleetFresh {
+		done := make(chan struct{})
+		close(done)
+		return done
+	}
+	ch := make(chan struct{})
+	c.inflight[id] = ch
+	go func() {
+		c.sem <- struct{}{}
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		fs, list := read(ctx, id)
+		cancel()
+		<-c.sem
+		c.mu.Lock()
+		c.entries[id] = fleetEntry{at: time.Now(), server: fs, containers: list}
+		delete(c.inflight, id)
+		c.mu.Unlock()
+		close(ch)
+	}()
+	return ch
+}
+
+// copyFleetEngine copies the engine's fields over a fleet row.
+func copyFleetEngine(dst, src *DockerFleetServer) {
+	dst.State, dst.Message = src.State, src.Message
+	dst.Running, dst.Total, dst.Paused, dst.Restarting = src.Running, src.Total, src.Paused, src.Restarting
+	dst.Stopped, dst.Failed = src.Stopped, src.Failed
+	dst.Healthy, dst.Unhealthy, dst.Starting = src.Healthy, src.Unhealthy, src.Starting
+	dst.Projects, dst.Version, dst.Via, dst.Podman = src.Projects, src.Version, src.Via, src.Podman
+	dst.Images, dst.CPUs, dst.Memory = src.Images, src.CPUs, src.Memory
+}
+
+// readFleetEngine reads one server's engine for the fleet list.
+func (h *serverHandler) readFleetEngine(ctx context.Context, id string) (DockerFleetServer, []DockerContainer) {
+	var fs DockerFleetServer
+	list := []DockerContainer{}
+	err := h.withConn(ctx, id, func(c *sshpool.Conn) error {
+		e, err := h.engine(ctx, id, c)
+		if err != nil {
+			return err
+		}
+		cs, err := e.client.Containers(ctx)
+		if err != nil {
+			return err
+		}
+		projects := map[string]bool{}
+		for _, c := range cs {
+			dc := toDockerContainer(id, c)
+			list = append(list, dc)
+			fs.Total++
+			switch c.State {
+			case "running":
+				fs.Running++
+			case "paused":
+				fs.Paused++
+			case "restarting":
+				fs.Restarting++
+			default:
+				fs.Stopped++
+				if c.State == "dead" || dockerExitFailed(c.Status) {
+					fs.Failed++
+				}
+			}
+			switch dc.Health {
+			case "healthy":
+				fs.Healthy++
+			case "unhealthy":
+				fs.Unhealthy++
+			case "starting":
+				fs.Starting++
+			}
+			if dc.Project != "" {
+				projects[dc.Project] = true
+			}
+		}
+		fs.Projects = len(projects)
+		fs.Via = e.via
+		if info, err := e.client.Info(ctx); err == nil {
+			fs.Images, fs.CPUs, fs.Memory = info.Images, info.NCPU, info.MemTotal
+			fs.Version = info.ServerVersion
+		}
+		if v, err := e.client.Version(ctx); err == nil {
+			fs.Version = v.Version
+			for _, comp := range v.Components {
+				if strings.Contains(strings.ToLower(comp.Name), "podman") {
+					fs.Podman = true
+				}
+			}
+		}
+		return nil
+	})
+	var un *dockerUnavailable
+	switch {
+	case err == nil:
+		fs.State = dockerReady
+	case errors.As(err, &un):
+		fs.State, fs.Message = un.state, un.message
+	default:
+		fs.State, fs.Message = "offline", dockerProblemText(dockerProblem(err))
+	}
+	return fs, list
 }
 
 // dockerExitFailed says a stopped container's status ("Exited (1) 3 hours
