@@ -26,12 +26,12 @@ import (
 // the TCP tables of each container's network namespace).
 
 const (
-	reportFresh   = 8 * time.Second  // a report this young is reused as is
-	reportStale   = 60 * time.Second // one this young is answered while a new one is taken
-	reportTimeout = time.Minute      // a measurement taken in the background
-	reportPoints  = 120              // live history points kept
-	reportGap     = 9 * time.Second  // closest two history points
-	reportSpark   = 30               // CPU points kept per container
+	reportFresh   = 8 * time.Second // a report this young is reused as is
+	reportStale   = 5 * time.Minute // one this young is answered while a new one is taken
+	reportTimeout = time.Minute     // a measurement taken in the background
+	reportPoints  = 120             // live history points kept
+	reportGap     = 9 * time.Second // closest two history points
+	reportSpark   = 30              // CPU points kept per container
 	reportIdle    = 15 * time.Minute
 	reportSockets = 6000 // TCP lines read per container
 	reportPeers   = 5    // outside addresses listed per link

@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/danielgtaylor/huma/v2"
@@ -25,6 +26,7 @@ import (
 
 const (
 	projectStatsFresh   = 8 * time.Second  // a measurement this young is reused
+	projectStatsStale   = time.Minute      // one this young is answered while a new one is taken
 	projectStatsEvery   = 30 * time.Second // background pace while watched
 	projectStatsWatch   = 30 * time.Minute // how long after the last look
 	projectStatsPoints  = 120              // history kept per project
@@ -168,8 +170,9 @@ type heldSample struct {
 }
 
 type serverProjectStats struct {
-	run   sync.Mutex // one measurement at a time
-	mu    sync.Mutex // the fields below
+	run   sync.Mutex  // one measurement at a time
+	bg    atomic.Bool // a measurement is being taken behind an answer
+	mu    sync.Mutex  // the fields below
 	last  *DockerProjectStatsList
 	asked time.Time
 	// recorded = the history recorder measured it lately: its state stays
@@ -249,6 +252,31 @@ func (h *serverHandler) projectStats(ctx context.Context, id string, asked bool)
 	st.last = &out
 	st.mu.Unlock()
 	return out, nil
+}
+
+// projectStatsQuick answers a page: the last measurement at once when it is
+// under a minute old (a new one is taken behind it, so the next poll gets
+// it), else waits for one. Measuring a busy server takes seconds.
+func (h *serverHandler) projectStatsQuick(ctx context.Context, id string) (DockerProjectStatsList, error) {
+	st := projectStatsFor(id)
+	st.mu.Lock()
+	st.asked = time.Now()
+	last := st.last
+	st.mu.Unlock()
+	if last == nil || time.Since(last.At) >= projectStatsStale {
+		return h.projectStats(ctx, id, true)
+	}
+	if time.Since(last.At) >= projectStatsFresh && st.bg.CompareAndSwap(false, true) {
+		go func() {
+			defer st.bg.Store(false)
+			bg, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
+			defer cancel()
+			if _, err := h.projectStats(bg, id, false); err != nil {
+				slog.Debug("docker project stats: measure", "server", id, "error", err)
+			}
+		}()
+	}
+	return *last, nil
 }
 
 func inspectAll(ctx context.Context, e *dockerEngine, cs []docker.ContainerSummary) map[string]docker.ContainerInspect {
@@ -706,7 +734,7 @@ func registerDockerProjectStats(api huma.API, h *serverHandler) {
 		ServerIDPath
 		Project string `query:"project" required:"false" maxLength:"63"`
 	}) (*struct{ Body DockerProjectStatsList }, error) {
-		out, err := h.projectStats(ctx, in.ID, true)
+		out, err := h.projectStatsQuick(ctx, in.ID)
 		if err != nil {
 			return nil, err
 		}

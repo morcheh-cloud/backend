@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha1"
 	"encoding/hex"
+	"maps"
 	"net/http"
 	"regexp"
 	"slices"
@@ -27,6 +28,7 @@ import (
 
 const (
 	trafficEvery   = 4 * time.Second
+	trafficWait    = 2 * time.Second // longest a request waits for a reading; the rest goes on behind it
 	trafficKeep    = 60
 	trafficMinutes = 30
 )
@@ -35,6 +37,7 @@ type trafficCount struct{ requests, ok, redirects, client, server, bytes int64 }
 
 type trafficState struct {
 	mu        sync.Mutex
+	busy      chan struct{} // a reading under way, closed when it ends
 	collected time.Time
 	err       string
 	marks     map[string]proxy.LogMark
@@ -132,19 +135,47 @@ func (h *proxyHandler) trafficOf(id uuid.UUID) *trafficState {
 	return st
 }
 
-// collect reads what the proxy's logs gained, unless that was done moments
-// ago. The caller holds st.mu.
-func (h *proxyHandler) collect(ctx context.Context, p sqlc.Proxy, d proxy.Driver, st *trafficState) {
-	if time.Since(st.collected) < trafficEvery {
+// refreshTraffic starts reading what the proxy's logs gained when that is
+// due, and waits for it a moment: a big gap (the first read after a restart
+// fills the hour back in) can take many seconds, so the answer then carries
+// what is counted so far and the next poll gets the rest.
+func (h *proxyHandler) refreshTraffic(ctx context.Context, p sqlc.Proxy, d proxy.Driver, st *trafficState) {
+	st.mu.Lock()
+	busy := st.busy
+	if busy == nil && time.Since(st.collected) >= trafficEvery {
+		busy = make(chan struct{})
+		st.busy = busy
+		go func() {
+			defer close(busy)
+			bg, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
+			defer cancel()
+			h.collect(bg, p, d, st)
+			st.mu.Lock()
+			st.busy = nil
+			st.mu.Unlock()
+		}()
+	}
+	st.mu.Unlock()
+	if busy == nil {
 		return
 	}
+	select {
+	case <-busy:
+	case <-time.After(trafficWait):
+	case <-ctx.Done():
+	}
+}
+
+// collect reads what the proxy's logs gained. It holds st.mu only while it
+// reads or writes the counts, never across the server's answer.
+func (h *proxyHandler) collect(ctx context.Context, p sqlc.Proxy, d proxy.Driver, st *trafficState) {
 	if p.Manager != "" {
 		h.collectManaged(ctx, p, d, st)
 		return
 	}
 	hosts, err := h.s.q.ListProxyHosts(ctx, p.ID)
 	if err != nil {
-		st.err = "Couldn't read the sites"
+		st.fail("Couldn't read the sites")
 		return
 	}
 	ids := []string{}
@@ -154,9 +185,14 @@ func (h *proxyHandler) collect(ctx context.Context, p sqlc.Proxy, d proxy.Driver
 		}
 	}
 	if len(ids) == 0 {
+		st.mu.Lock()
 		st.collected, st.err = time.Now(), ""
+		st.mu.Unlock()
 		return
 	}
+	st.mu.Lock()
+	marks := maps.Clone(st.marks)
+	st.mu.Unlock()
 	cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	var out string
@@ -165,14 +201,22 @@ func (h *proxyHandler) collect(ctx context.Context, p sqlc.Proxy, d proxy.Driver
 		if err != nil {
 			return err
 		}
-		out, err = sh.run(cctx, d.TrafficScript(ids, st.marks))
+		out, err = sh.run(cctx, d.TrafficScript(ids, marks))
 		return err
 	})
 	if err != nil {
-		st.err = proxyProblemText(err)
+		st.fail(proxyProblemText(err))
 		return
 	}
+	st.mu.Lock()
 	st.add(d, out, ids)
+	st.mu.Unlock()
+}
+
+func (st *trafficState) fail(text string) {
+	st.mu.Lock()
+	st.err = text
+	st.mu.Unlock()
 }
 
 // collectManaged is collect for a proxy manager's container: its sites'
@@ -180,9 +224,14 @@ func (h *proxyHandler) collect(ctx context.Context, p sqlc.Proxy, d proxy.Driver
 func (h *proxyHandler) collectManaged(ctx context.Context, p sqlc.Proxy, d proxy.Driver, st *trafficState) {
 	ft, ok := d.(fileTraffic)
 	if !ok {
+		st.mu.Lock()
 		st.collected, st.err = time.Now(), ""
+		st.mu.Unlock()
 		return
 	}
+	st.mu.Lock()
+	logs, logsAt, marks := st.logs, st.logsAt, maps.Clone(st.marks)
+	st.mu.Unlock()
 	cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	var out string
@@ -191,36 +240,39 @@ func (h *proxyHandler) collectManaged(ctx context.Context, p sqlc.Proxy, d proxy
 		if err != nil {
 			return err
 		}
-		if st.logs == nil || time.Since(st.logsAt) > managedLogsEvery {
+		if logs == nil || time.Since(logsAt) > managedLogsEvery {
 			text, err := sh.run(cctx, d.InspectScript())
 			if err != nil {
 				return err
 			}
-			st.logs, st.logsAt = managedLogs(d.ParseInspect(text).Sites), time.Now()
+			logs, logsAt = managedLogs(d.ParseInspect(text).Sites), time.Now()
 		}
-		paths := make(map[string]string, len(st.logs))
-		for k, l := range st.logs {
+		paths := make(map[string]string, len(logs))
+		for k, l := range logs {
 			paths[k] = l.path
 		}
 		if len(paths) == 0 {
 			return nil
 		}
-		out, err = sh.run(cctx, ft.FileTrafficScript(paths, st.marks))
+		out, err = sh.run(cctx, ft.FileTrafficScript(paths, marks))
 		return err
 	})
 	if err != nil {
-		st.err = proxyProblemText(err)
+		st.fail(proxyProblemText(err))
 		return
 	}
-	ids := make([]string, 0, len(st.logs))
-	for k := range st.logs {
+	ids := make([]string, 0, len(logs))
+	for k := range logs {
 		ids = append(ids, k)
 	}
+	st.mu.Lock()
+	st.logs, st.logsAt = logs, logsAt
 	st.add(d, out, ids)
+	st.mu.Unlock()
 }
 
 // add counts a traffic script's output, then forgets old minutes and logs
-// no longer read (ids = the ones read now).
+// no longer read (ids = the ones read now). The caller holds st.mu.
 func (st *trafficState) add(d proxy.Driver, out string, ids []string) {
 	hits, marks := d.ParseTraffic(out)
 	st.marks = marks
@@ -306,12 +358,12 @@ func (h *proxyHandler) registerTraffic(api huma.API, tags []string) {
 			go func() {
 				defer wg.Done()
 				st := h.trafficOf(p.ID)
-				st.mu.Lock()
-				defer st.mu.Unlock()
 				// A proxy known to be down isn't asked; what was counted stays.
 				if p.Status != "unreachable" && p.Status != "not_installed" {
-					h.collect(context.WithoutCancel(ctx), p, d, st)
+					h.refreshTraffic(ctx, p, d, st)
 				}
+				st.mu.Lock()
+				defer st.mu.Unlock()
 				src := ProxyTrafficSource{ProxyID: p.ID, OK: st.err == "" && !st.collected.IsZero(), Error: st.err}
 				if !st.collected.IsZero() {
 					t := st.collected

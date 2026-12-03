@@ -135,7 +135,9 @@ func (h *serverHandler) visibleMap(ctx context.Context, p *principal, m *Network
 
 func (st *netmapState) get(ctx context.Context, h *serverHandler, refresh bool) (*NetworkMap, error) {
 	st.mu.Lock()
-	if st.last != nil && !refresh && st.running == nil {
+	// A scan under way (someone pressed Rescan) doesn't hold up the others:
+	// they get the last map until it ends.
+	if st.last != nil && !refresh {
 		m := st.last
 		st.mu.Unlock()
 		return m, nil

@@ -444,9 +444,9 @@ const collectScript = `m=` + cronMarker + `
 echo "$m who"; id -u
 echo "$m clock"; date '+%s %z'
 echo "$m tz"
-tz=$(timedatectl show -p Timezone --value 2>/dev/null)
+tz=$(readlink /etc/localtime 2>/dev/null | sed -n 's|.*zoneinfo/||p')
 [ -n "$tz" ] || tz=$(cat /etc/timezone 2>/dev/null)
-[ -n "$tz" ] || tz=$(readlink /etc/localtime 2>/dev/null | sed -n 's|.*zoneinfo/||p')
+[ -n "$tz" ] || tz=$(timedatectl show -p Timezone --value 2>/dev/null)
 echo "$tz"
 echo "$m daemon"
 for p in /proc/[0-9]*; do

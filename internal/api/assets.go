@@ -541,6 +541,30 @@ func (h *assetHandler) syncAssets(ctx context.Context, ws uuid.UUID, force bool)
 	}
 	h.synced[ws] = time.Now()
 	h.mu.Unlock()
+	if force {
+		h.syncNow(ctx, ws)
+		return
+	}
+	// Syncing a big workspace takes seconds: a read waits for it a moment,
+	// then answers what is stored while it goes on (the next poll has it).
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		bg, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
+		defer cancel()
+		h.syncNow(bg, ws)
+	}()
+	select {
+	case <-done:
+	case <-time.After(assetSyncWait):
+	case <-ctx.Done():
+	}
+}
+
+// assetSyncWait is how long a read waits for the sync behind it.
+const assetSyncWait = time.Second
+
+func (h *assetHandler) syncNow(ctx context.Context, ws uuid.UUID) {
 	rows, err := h.q.SyncAssetSources(ctx, ws)
 	if err != nil {
 		slog.Warn("assets: sync", "workspace", ws, "error", err)
