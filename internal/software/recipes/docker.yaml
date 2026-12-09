@@ -6,12 +6,26 @@ description: |
   compose plugin that every Docker app in this catalog needs. On a server
   that already has Docker (for example the distro's docker.io), only the
   missing compose plugin is added; the engine is left as it is.
+  Where Docker's repository is blocked (for example servers in Iran), pick
+  a mirror of it or the distribution's own packages (docker.io); Automatic
+  falls back to them by itself.
 kind: package
 category: Containers
 icon: container
 logo: docker
 website: https://docs.docker.com/engine/
 os: [apt, dnf, yum, zypper]
+params:
+  - name: DOCKER_SOURCE
+    label: Install from
+    help: Automatic tries Docker's repository and falls back to the distribution's packages (docker.io) when it's blocked or fails.
+    type: select
+    options: [Automatic, Docker's repository, Distribution packages]
+    default: Automatic
+  - name: DOCKER_MIRROR
+    label: Mirror of Docker's repository
+    help: Optional. A mirror of download.docker.com to use instead, like https://docker.example.ir (it must have the same /linux/… layout).
+    type: text
 packages:
   apt: [docker-ce, docker-ce-cli, containerd.io, docker-compose-plugin, docker-buildx-plugin]
   dnf: [docker-ce, docker-ce-cli, containerd.io, docker-compose-plugin, docker-buildx-plugin]
@@ -23,6 +37,67 @@ also:
   dnf: [moby-engine, docker-compose, docker-buildx]
 version: docker version --format '{{.Server.Version}}' 2>/dev/null || docker --version | sed 's/^Docker version \([^,]*\).*/\1/'
 install: |
+  # Docker's own script runs apt/dnf itself, without waiting for a lock
+  # another package manager (unattended-upgrades on a fresh server) holds:
+  # wait here first, and make apt wait on its own for the rest.
+  docker_lock_wait() {
+    pkg_wait || exit 1
+    if [ "$PM" = apt ] && [ -d /etc/apt/apt.conf.d ]; then
+      echo 'DPkg::Lock::Timeout "900";' >/etc/apt/apt.conf.d/99morche-lock-wait
+      trap 'rm -f /etc/apt/apt.conf.d/99morche-lock-wait' EXIT
+    fi
+  }
+  # Docker's repository left half set up (blocked address, failed script)
+  # would break every later apt/dnf update: take it out again.
+  docker_repo_drop() {
+    rm -f /etc/apt/sources.list.d/docker.list /etc/apt/sources.list.d/docker.sources \
+      /etc/apt/keyrings/docker.asc /etc/apt/keyrings/docker.gpg \
+      /etc/yum.repos.d/docker-ce.repo 2>/dev/null || true
+  }
+  docker_from_docker() {
+    command -v curl >/dev/null 2>&1 || { pkg_refresh; pkg_install curl; }
+    base="${DOCKER_MIRROR%/}"
+    if [ -n "$base" ]; then
+      echo "Using the mirror $base for Docker's repository."
+    else
+      base=https://download.docker.com
+    fi
+    if ! curl -fsS --max-time 20 -o /dev/null "$base/linux/"; then
+      echo "Can't reach $base (blocked or down)." >&2
+      return 1
+    fi
+    script=/tmp/morche-get-docker.sh
+    if ! curl -fsSL --max-time 60 https://get.docker.com -o "$script" &&
+       ! curl -fsSL --max-time 60 https://raw.githubusercontent.com/docker/docker-install/master/install.sh -o "$script"; then
+      echo "Can't download Docker's install script (get.docker.com)." >&2
+      rm -f "$script"
+      return 1
+    fi
+    echo "Running Docker's install script (get.docker.com)…"
+    docker_lock_wait
+    if [ -n "$DOCKER_MIRROR" ]; then
+      DOWNLOAD_URL="$base" sh "$script" || { rm -f "$script"; docker_repo_drop; return 1; }
+    else
+      sh "$script" || { rm -f "$script"; docker_repo_drop; return 1; }
+    fi
+    rm -f "$script"
+  }
+  docker_from_distro() {
+    echo "Installing Docker from the distribution's own packages…"
+    docker_lock_wait
+    pkg_refresh
+    case "$PM" in
+      apt)
+        pkg_install docker.io
+        pkg_install docker-compose-v2 || pkg_install docker-compose-plugin || pkg_install docker-compose || true
+        pkg_install docker-buildx || true ;;
+      dnf|yum)
+        pkg_install moby-engine || { echo "This distribution has no Docker package of its own (moby-engine). Use Docker's repository or a mirror of it." >&2; return 1; }
+        pkg_install docker-compose || true
+        pkg_install docker-buildx || true ;;
+      zypper) pkg_install docker docker-compose ;;
+    esac
+  }
   if command -v docker >/dev/null 2>&1; then
     # Docker is already here (maybe the distro's docker.io): leave the
     # engine alone and add only the compose plugin when it's missing.
@@ -38,18 +113,21 @@ install: |
       esac
     fi
   elif [ "$PM" = zypper ]; then
-    pkg_refresh
-    pkg_install docker docker-compose
+    docker_from_distro
   else
-    command -v curl >/dev/null 2>&1 || { pkg_refresh; pkg_install curl; }
-    echo "Running Docker's install script (get.docker.com)…"
-    curl -fsSL https://get.docker.com -o /tmp/morche-get-docker.sh
-    sh /tmp/morche-get-docker.sh
-    rm -f /tmp/morche-get-docker.sh
+    case "$DOCKER_SOURCE" in
+      "Docker's repository") docker_from_docker ;;
+      "Distribution packages") docker_from_distro ;;
+      *)
+        if ! docker_from_docker; then
+          echo "Docker's repository didn't work here; falling back to the distribution's packages."
+          docker_from_distro
+        fi ;;
+    esac
   fi
   systemctl enable --now docker 2>/dev/null || service docker start 2>/dev/null || true
   docker version
-  docker compose version
+  docker compose version || echo "The compose plugin isn't available from this source; Docker apps that need it won't start until it's added." >&2
 notes: |
   Add a user to the docker group to run docker without sudo:
   usermod -aG docker <user> (then sign in again).
