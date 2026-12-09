@@ -55,6 +55,17 @@ func (a *authz) panelUser(u sqlc.User) PanelUser {
 type twoFactorChallenge struct {
 	user     uuid.UUID
 	remember bool
+	stamp    string
+}
+
+// accountStamp changes when the password or the second step does (changed,
+// reset by an admin, turned off, moved): a waiting attempt then starts over.
+func accountStamp(u sqlc.User) string {
+	enabled := ""
+	if u.TotpEnabledAt != nil {
+		enabled = u.TotpEnabledAt.UTC().Format(time.RFC3339Nano)
+	}
+	return hex.EncodeToString(auth.HashToken(u.PasswordHash + "|" + enabled))[:32]
 }
 
 func challengeKey(token string) string {
@@ -68,10 +79,11 @@ func (a *authz) startChallenge(ctx context.Context, u sqlc.User, remember bool) 
 	if err != nil {
 		return http.Cookie{}, err
 	}
-	v := u.ID.String()
+	flag := ""
 	if remember {
-		v += "|remember"
+		flag = "remember"
 	}
+	v := u.ID.String() + "|" + flag + "|" + accountStamp(u)
 	if err := a.rdb.Client.Set(ctx, challengeKey(token), v, twoFactorTTL).Err(); err != nil {
 		return http.Cookie{}, err
 	}
@@ -89,12 +101,15 @@ func (a *authz) readChallenge(ctx context.Context, token string) (twoFactorChall
 	if err != nil {
 		return twoFactorChallenge{}, false
 	}
-	id, rest, _ := strings.Cut(v, "|")
-	uid, err := uuid.Parse(id)
+	parts := strings.Split(v, "|")
+	if len(parts) != 3 {
+		return twoFactorChallenge{}, false
+	}
+	uid, err := uuid.Parse(parts[0])
 	if err != nil {
 		return twoFactorChallenge{}, false
 	}
-	return twoFactorChallenge{user: uid, remember: rest == "remember"}, true
+	return twoFactorChallenge{user: uid, remember: parts[1] == "remember", stamp: parts[2]}, true
 }
 
 func (a *authz) clearChallengeCookie() http.Cookie {
@@ -162,6 +177,8 @@ type TwoFactorStateOutput struct{ Body TwoFactorState }
 
 type PasswordConfirmBody struct {
 	Password string `json:"password" maxLength:"1024"`
+	// Needed once it's on: the password alone can't change the second step.
+	Code string `json:"code,omitempty" maxLength:"32" doc:"Once two-step sign-in is on: a code from the current app or a recovery code."`
 }
 
 type TwoFactorSetup struct {
@@ -221,7 +238,9 @@ func registerTwoFactor(api huma.API, a *authz) {
 		}
 		key := challengeKey(in.Challenge)
 		tries, byUser := "2fa:try:"+key, "2fa:user:"+ch.user.String()
-		if a.over(ctx, tries, twoFactorTries) || a.over(ctx, byUser, twoFactorUserTries) {
+		// Counted before the check, so parallel guesses can't slip past the
+		// limit. The attempt itself lives in Redis: without it nothing gets in.
+		if a.hit(ctx, tries, twoFactorTTL) > twoFactorTries || a.hit(ctx, byUser, 15*time.Minute) > twoFactorUserTries {
 			a.rdb.Client.Del(ctx, key)
 			return nil, errTooMany()
 		}
@@ -236,17 +255,16 @@ func registerTwoFactor(api huma.API, a *authz) {
 			a.rdb.Client.Del(ctx, key)
 			return nil, huma.Error403Forbidden("This account is blocked. Ask an admin.")
 		}
-		var recovery bool
-		if u.TotpEnabledAt != nil {
-			recovery, ok, err = a.checkSecondFactor(ctx, a.q, u, in.Body.Code)
-			if err != nil {
-				return nil, internalError(err)
-			}
+		// The password or the second step changed since: start over.
+		if u.TotpEnabledAt == nil || ch.stamp != accountStamp(u) {
+			a.rdb.Client.Del(ctx, key)
+			return nil, expired
 		}
-		// Turned off by an admin meanwhile: the password was enough.
-		if u.TotpEnabledAt != nil && !ok {
-			a.hit(ctx, tries, twoFactorTTL)
-			a.hit(ctx, byUser, 15*time.Minute)
+		recovery, ok, err := a.checkSecondFactor(ctx, a.q, u, in.Body.Code)
+		if err != nil {
+			return nil, internalError(err)
+		}
+		if !ok {
 			a.logSignIn(ctx, a.q, clientRow(ctx, sqlc.RecordSignInParams{
 				UserID: &u.ID, Username: u.Username, Kind: "failed", Reason: "wrong_code",
 			}))
@@ -309,6 +327,24 @@ func registerTwoFactor(api huma.API, a *authz) {
 		return nil
 	}
 
+	// confirmCode checks a code from the current app (or a recovery code)
+	// before the second step itself changes.
+	confirmCode := func(ctx context.Context, u sqlc.User, code string) error {
+		key := "2fa:confirm:" + u.ID.String()
+		if a.hit(ctx, key, 15*time.Minute) > 5 {
+			return errTooMany()
+		}
+		_, ok, err := a.checkSecondFactor(ctx, a.q, u, code)
+		if err != nil {
+			return internalError(err)
+		}
+		if !ok {
+			return fieldError("body.code", "That code isn't right.", nil)
+		}
+		a.forget(ctx, key)
+		return nil
+	}
+
 	huma.Register(api, huma.Operation{
 		OperationID: "get-two-factor", Method: http.MethodGet, Path: "/auth/two-factor",
 		Summary: "Your two-step sign-in", Tags: tags,
@@ -319,11 +355,16 @@ func registerTwoFactor(api huma.API, a *authz) {
 	huma.Register(api, huma.Operation{
 		OperationID: "setup-two-factor", Method: http.MethodPost, Path: "/auth/two-factor/setup",
 		Summary: "Start setting up an authenticator app", Tags: tags,
-		Description: "Returns a new secret. Nothing changes until /auth/two-factor/enable gets a code made from it, so it also moves the sign-in to a new phone.",
+		Description: "Returns a new secret. Nothing changes until /auth/two-factor/enable gets a code made from it, so it also moves the sign-in to a new phone; then it also needs a code from the current app or a recovery code.",
 	}, func(ctx context.Context, in *struct{ Body PasswordConfirmBody }) (*TwoFactorSetupOutput, error) {
 		u := principalOf(ctx).User
 		if err := confirmPassword(ctx, u, in.Body.Password); err != nil {
 			return nil, err
+		}
+		if u.TotpEnabledAt != nil {
+			if err := confirmCode(ctx, u, in.Body.Code); err != nil {
+				return nil, err
+			}
 		}
 		secret, err := auth.NewTotpSecret()
 		if err != nil {
@@ -344,9 +385,11 @@ func registerTwoFactor(api huma.API, a *authz) {
 	huma.Register(api, huma.Operation{
 		OperationID: "enable-two-factor", Method: http.MethodPost, Path: "/auth/two-factor/enable",
 		Summary: "Turn on two-step sign-in", Tags: tags,
-		Description: "Takes a code from the app just set up. Returns new recovery codes, once; earlier ones stop working.",
+		Description: "Takes a code from the app just set up. Returns new recovery codes, once; earlier ones stop working. Moving to a new phone also signs out your other sessions and closes your terminals.",
 	}, func(ctx context.Context, in *struct{ Body TwoFactorCodeBody }) (*RecoveryCodesOutput, error) {
-		u := principalOf(ctx).User
+		p := principalOf(ctx)
+		u := p.User
+		moving := u.TotpEnabledAt != nil
 		key := "2fa:enable:" + u.ID.String()
 		if a.over(ctx, key, 10) {
 			return nil, errTooMany()
@@ -376,12 +419,21 @@ func registerTwoFactor(api huma.API, a *authz) {
 				return internalError(err)
 			}
 			out.Body.Codes = codes
+			// A new phone: whoever was signed in with the old one is out.
+			if moving {
+				if err := q.DeleteOtherUserSessions(ctx, sqlc.DeleteOtherUserSessionsParams{UserID: u.ID, Keep: p.SessionID}); err != nil {
+					return internalError(err)
+				}
+			}
 			return nil
 		})
 		if err != nil {
 			return nil, err
 		}
 		a.forget(ctx, key)
+		if moving {
+			a.terms.KillOwner(u.ID.String())
+		}
 		a.invalidate()
 		return out, nil
 	})
@@ -402,7 +454,7 @@ func registerTwoFactor(api huma.API, a *authz) {
 			return nil, err
 		}
 		key := "2fa:disable:" + u.ID.String()
-		if a.over(ctx, key, 5) {
+		if a.hit(ctx, key, 15*time.Minute) > 5 {
 			return nil, errTooMany()
 		}
 		var nu sqlc.User
@@ -412,7 +464,6 @@ func registerTwoFactor(api huma.API, a *authz) {
 				return internalError(err)
 			}
 			if !ok {
-				a.hit(ctx, key, 15*time.Minute)
 				return fieldError("body.code", "That code isn't right.", nil)
 			}
 			if nu, err = q.DisableTotp(ctx, u.ID); err != nil {
@@ -434,13 +485,16 @@ func registerTwoFactor(api huma.API, a *authz) {
 	huma.Register(api, huma.Operation{
 		OperationID: "new-recovery-codes", Method: http.MethodPost, Path: "/auth/two-factor/recovery-codes",
 		Summary: "Make new recovery codes", Tags: tags,
-		Description: "The old ones stop working. Shown once.",
+		Description: "Needs the password and a code from the app or a recovery code. The old ones stop working. Shown once.",
 	}, func(ctx context.Context, in *struct{ Body PasswordConfirmBody }) (*RecoveryCodesOutput, error) {
 		u := principalOf(ctx).User
 		if u.TotpEnabledAt == nil {
 			return nil, huma.Error409Conflict("Turn on two-step sign-in first.")
 		}
 		if err := confirmPassword(ctx, u, in.Body.Password); err != nil {
+			return nil, err
+		}
+		if err := confirmCode(ctx, u, in.Body.Code); err != nil {
 			return nil, err
 		}
 		codes, err := newRecoveryCodes(ctx, a.q, u.ID)
