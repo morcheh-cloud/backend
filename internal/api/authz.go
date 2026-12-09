@@ -22,6 +22,7 @@ import (
 	"github.com/morche/backend/internal/database/sqlc"
 	"github.com/morche/backend/internal/events"
 	"github.com/morche/backend/internal/jobs"
+	"github.com/morche/backend/internal/secrets"
 	"github.com/morche/backend/internal/terminal"
 )
 
@@ -95,6 +96,8 @@ type authz struct {
 	events *events.Bus
 	// panelURL is where the panel is served ("" = unknown), for links in events.
 	panelURL string
+	// box seals two-step sign-in secrets. Set by build.
+	box *secrets.Box
 }
 
 func newAuthz(cfg *config.Config, db *pgxpool.Pool, rdb *cache.Cache, runner *jobs.Runner, terms *terminal.Manager) *authz {
@@ -248,6 +251,10 @@ func (a *authz) authorizeAs(ctx context.Context, p *principal, pol policy, rawID
 	}
 	if u.MustChangePassword {
 		return nil, &denied{http.StatusForbidden, "Change your password to continue."}
+	}
+	// Only sessions: an API token was made by someone already signed in.
+	if p.SessionID != uuid.Nil && a.mustSetUpTwoFactor(u) {
+		return nil, &denied{http.StatusForbidden, "Turn on two-step sign-in to continue."}
 	}
 	var err error
 	if p.Access, err = a.accessOf(ctx, u); err != nil {
@@ -864,7 +871,7 @@ func (a *authz) sweep(ctx context.Context) {
 		if w.pol.kind == kindSession {
 			continue
 		}
-		if u.Status != "active" || u.MustChangePassword {
+		if u.Status != "active" || u.MustChangePassword || a.mustSetUpTwoFactor(u) {
 			w.cancel()
 			continue
 		}

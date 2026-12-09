@@ -117,7 +117,7 @@ func (q *Queries) GetApiToken(ctx context.Context, id uuid.UUID) (ApiToken, erro
 }
 
 const getApiTokenByHash = `-- name: GetApiTokenByHash :one
-SELECT t.id, t.user_id, t.name, t.prefix, t.token_hash, t.read_only, t.expires_at, t.last_used_at, t.last_used_ip, t.created_at, u.id, u.username, u.email, u.first_name, u.full_name, u.password_hash, u.role, u.status, u.must_change_password, u.last_login_at, u.created_at, u.updated_at
+SELECT t.id, t.user_id, t.name, t.prefix, t.token_hash, t.read_only, t.expires_at, t.last_used_at, t.last_used_ip, t.created_at, u.id, u.username, u.email, u.first_name, u.full_name, u.password_hash, u.role, u.status, u.must_change_password, u.last_login_at, u.created_at, u.updated_at, u.totp_secret, u.totp_pending, u.totp_enabled_at, u.totp_last_step
 FROM api_tokens t
 JOIN users u ON u.id = t.user_id
 WHERE t.token_hash = $1 AND (t.expires_at IS NULL OR t.expires_at > now())
@@ -155,12 +155,16 @@ func (q *Queries) GetApiTokenByHash(ctx context.Context, tokenHash []byte) (GetA
 		&i.User.LastLoginAt,
 		&i.User.CreatedAt,
 		&i.User.UpdatedAt,
+		&i.User.TotpSecret,
+		&i.User.TotpPending,
+		&i.User.TotpEnabledAt,
+		&i.User.TotpLastStep,
 	)
 	return i, err
 }
 
 const getApiTokenUser = `-- name: GetApiTokenUser :one
-SELECT u.id, u.username, u.email, u.first_name, u.full_name, u.password_hash, u.role, u.status, u.must_change_password, u.last_login_at, u.created_at, u.updated_at
+SELECT u.id, u.username, u.email, u.first_name, u.full_name, u.password_hash, u.role, u.status, u.must_change_password, u.last_login_at, u.created_at, u.updated_at, u.totp_secret, u.totp_pending, u.totp_enabled_at, u.totp_last_step
 FROM api_tokens t
 JOIN users u ON u.id = t.user_id
 WHERE t.id = $1 AND (t.expires_at IS NULL OR t.expires_at > now())
@@ -187,6 +191,10 @@ func (q *Queries) GetApiTokenUser(ctx context.Context, id uuid.UUID) (GetApiToke
 		&i.User.LastLoginAt,
 		&i.User.CreatedAt,
 		&i.User.UpdatedAt,
+		&i.User.TotpSecret,
+		&i.User.TotpPending,
+		&i.User.TotpEnabledAt,
+		&i.User.TotpLastStep,
 	)
 	return i, err
 }

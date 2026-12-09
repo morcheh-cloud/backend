@@ -42,6 +42,8 @@ var allowlistExempt = map[string]bool{
 type allowlist struct {
 	on       bool
 	prefixes []netip.Prefix
+	// requireTwoFactor rides along: the same settings row, read as often.
+	requireTwoFactor string
 }
 
 func (l *allowlist) allows(ip string) bool {
@@ -100,7 +102,7 @@ func readAllowEntries(raw []byte) []AllowEntry {
 }
 
 func toAllowlist(st sqlc.AppSetting) *allowlist {
-	l := &allowlist{on: st.IpAllowlistEnabled}
+	l := &allowlist{on: st.IpAllowlistEnabled, requireTwoFactor: st.RequireTwoFactor}
 	for _, e := range readAllowEntries(st.IpAllowlist) {
 		if p, err := parseAllowEntry(e.Address); err == nil {
 			l.prefixes = append(l.prefixes, p)

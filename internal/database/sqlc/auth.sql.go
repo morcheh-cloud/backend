@@ -28,6 +28,21 @@ func (q *Queries) AddGroupMembers(ctx context.Context, arg AddGroupMembersParams
 	return err
 }
 
+const addRecoveryCodes = `-- name: AddRecoveryCodes :exec
+INSERT INTO user_recovery_codes (user_id, code_hash)
+SELECT $1, unnest($2::bytea[])
+`
+
+type AddRecoveryCodesParams struct {
+	UserID uuid.UUID `json:"user_id"`
+	Hashes [][]byte  `json:"hashes"`
+}
+
+func (q *Queries) AddRecoveryCodes(ctx context.Context, arg AddRecoveryCodesParams) error {
+	_, err := q.db.Exec(ctx, addRecoveryCodes, arg.UserID, arg.Hashes)
+	return err
+}
+
 const clearGroupMembers = `-- name: ClearGroupMembers :exec
 DELETE FROM group_members WHERE group_id = $1
 `
@@ -46,6 +61,51 @@ func (q *Queries) CountActiveAdmins(ctx context.Context) (int32, error) {
 	var column_1 int32
 	err := row.Scan(&column_1)
 	return column_1, err
+}
+
+const countRecoveryCodes = `-- name: CountRecoveryCodes :one
+SELECT count(*) FILTER (WHERE used_at IS NULL)::int AS left_count, count(*)::int AS total
+FROM user_recovery_codes WHERE user_id = $1
+`
+
+type CountRecoveryCodesRow struct {
+	LeftCount int32 `json:"left_count"`
+	Total     int32 `json:"total"`
+}
+
+func (q *Queries) CountRecoveryCodes(ctx context.Context, userID uuid.UUID) (CountRecoveryCodesRow, error) {
+	row := q.db.QueryRow(ctx, countRecoveryCodes, userID)
+	var i CountRecoveryCodesRow
+	err := row.Scan(&i.LeftCount, &i.Total)
+	return i, err
+}
+
+const countTwoFactor = `-- name: CountTwoFactor :one
+SELECT count(*)::int AS active,
+       count(*) FILTER (WHERE totp_enabled_at IS NOT NULL)::int AS with_it,
+       count(*) FILTER (WHERE role = 'admin')::int AS admins,
+       count(*) FILTER (WHERE role = 'admin' AND totp_enabled_at IS NOT NULL)::int AS admins_with_it
+FROM users WHERE status = 'active'
+`
+
+type CountTwoFactorRow struct {
+	Active       int32 `json:"active"`
+	WithIt       int32 `json:"with_it"`
+	Admins       int32 `json:"admins"`
+	AdminsWithIt int32 `json:"admins_with_it"`
+}
+
+// Active people, and how many of them (and of the admins) have it on.
+func (q *Queries) CountTwoFactor(ctx context.Context) (CountTwoFactorRow, error) {
+	row := q.db.QueryRow(ctx, countTwoFactor)
+	var i CountTwoFactorRow
+	err := row.Scan(
+		&i.Active,
+		&i.WithIt,
+		&i.Admins,
+		&i.AdminsWithIt,
+	)
+	return i, err
 }
 
 const countUserSessions = `-- name: CountUserSessions :one
@@ -173,7 +233,7 @@ func (q *Queries) CreateSession(ctx context.Context, arg CreateSessionParams) (S
 const createUser = `-- name: CreateUser :one
 INSERT INTO users (username, email, first_name, full_name, password_hash, role, status, must_change_password)
 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-RETURNING id, username, email, first_name, full_name, password_hash, role, status, must_change_password, last_login_at, created_at, updated_at
+RETURNING id, username, email, first_name, full_name, password_hash, role, status, must_change_password, last_login_at, created_at, updated_at, totp_secret, totp_pending, totp_enabled_at, totp_last_step
 `
 
 type CreateUserParams struct {
@@ -212,6 +272,10 @@ func (q *Queries) CreateUser(ctx context.Context, arg CreateUserParams) (User, e
 		&i.LastLoginAt,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.TotpSecret,
+		&i.TotpPending,
+		&i.TotpEnabledAt,
+		&i.TotpLastStep,
 	)
 	return i, err
 }
@@ -299,6 +363,15 @@ func (q *Queries) DeleteOtherUserSessions(ctx context.Context, arg DeleteOtherUs
 	return err
 }
 
+const deleteRecoveryCodes = `-- name: DeleteRecoveryCodes :exec
+DELETE FROM user_recovery_codes WHERE user_id = $1
+`
+
+func (q *Queries) DeleteRecoveryCodes(ctx context.Context, userID uuid.UUID) error {
+	_, err := q.db.Exec(ctx, deleteRecoveryCodes, userID)
+	return err
+}
+
 const deleteSession = `-- name: DeleteSession :exec
 DELETE FROM sessions WHERE id = $1
 `
@@ -348,6 +421,74 @@ DELETE FROM workspace_logos WHERE workspace_id = $1
 func (q *Queries) DeleteWorkspaceLogo(ctx context.Context, workspaceID uuid.UUID) error {
 	_, err := q.db.Exec(ctx, deleteWorkspaceLogo, workspaceID)
 	return err
+}
+
+const disableTotp = `-- name: DisableTotp :one
+UPDATE users SET totp_secret = NULL, totp_pending = NULL, totp_enabled_at = NULL,
+    totp_last_step = 0, updated_at = now()
+WHERE id = $1
+RETURNING id, username, email, first_name, full_name, password_hash, role, status, must_change_password, last_login_at, created_at, updated_at, totp_secret, totp_pending, totp_enabled_at, totp_last_step
+`
+
+func (q *Queries) DisableTotp(ctx context.Context, id uuid.UUID) (User, error) {
+	row := q.db.QueryRow(ctx, disableTotp, id)
+	var i User
+	err := row.Scan(
+		&i.ID,
+		&i.Username,
+		&i.Email,
+		&i.FirstName,
+		&i.FullName,
+		&i.PasswordHash,
+		&i.Role,
+		&i.Status,
+		&i.MustChangePassword,
+		&i.LastLoginAt,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.TotpSecret,
+		&i.TotpPending,
+		&i.TotpEnabledAt,
+		&i.TotpLastStep,
+	)
+	return i, err
+}
+
+const enableTotp = `-- name: EnableTotp :one
+UPDATE users SET totp_secret = totp_pending, totp_pending = NULL, totp_enabled_at = now(),
+    totp_last_step = $1, updated_at = now()
+WHERE id = $2 AND totp_pending IS NOT NULL
+RETURNING id, username, email, first_name, full_name, password_hash, role, status, must_change_password, last_login_at, created_at, updated_at, totp_secret, totp_pending, totp_enabled_at, totp_last_step
+`
+
+type EnableTotpParams struct {
+	LastStep int64     `json:"last_step"`
+	ID       uuid.UUID `json:"id"`
+}
+
+// The pending secret becomes the one in force.
+func (q *Queries) EnableTotp(ctx context.Context, arg EnableTotpParams) (User, error) {
+	row := q.db.QueryRow(ctx, enableTotp, arg.LastStep, arg.ID)
+	var i User
+	err := row.Scan(
+		&i.ID,
+		&i.Username,
+		&i.Email,
+		&i.FirstName,
+		&i.FullName,
+		&i.PasswordHash,
+		&i.Role,
+		&i.Status,
+		&i.MustChangePassword,
+		&i.LastLoginAt,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.TotpSecret,
+		&i.TotpPending,
+		&i.TotpEnabledAt,
+		&i.TotpLastStep,
+	)
+	return i, err
 }
 
 const findGrant = `-- name: FindGrant :one
@@ -458,7 +599,7 @@ func (q *Queries) GetServerWorkspace(ctx context.Context, id uuid.UUID) (uuid.UU
 }
 
 const getSessionByHash = `-- name: GetSessionByHash :one
-SELECT s.id, s.user_id, s.token_hash, s.remember, s.user_agent, s.ip, s.expires_at, s.last_seen_at, s.created_at, u.id, u.username, u.email, u.first_name, u.full_name, u.password_hash, u.role, u.status, u.must_change_password, u.last_login_at, u.created_at, u.updated_at
+SELECT s.id, s.user_id, s.token_hash, s.remember, s.user_agent, s.ip, s.expires_at, s.last_seen_at, s.created_at, u.id, u.username, u.email, u.first_name, u.full_name, u.password_hash, u.role, u.status, u.must_change_password, u.last_login_at, u.created_at, u.updated_at, u.totp_secret, u.totp_pending, u.totp_enabled_at, u.totp_last_step
 FROM sessions s
 JOIN users u ON u.id = s.user_id
 WHERE s.token_hash = $1 AND s.expires_at > now()
@@ -494,12 +635,16 @@ func (q *Queries) GetSessionByHash(ctx context.Context, tokenHash []byte) (GetSe
 		&i.User.LastLoginAt,
 		&i.User.CreatedAt,
 		&i.User.UpdatedAt,
+		&i.User.TotpSecret,
+		&i.User.TotpPending,
+		&i.User.TotpEnabledAt,
+		&i.User.TotpLastStep,
 	)
 	return i, err
 }
 
 const getSessionUser = `-- name: GetSessionUser :one
-SELECT u.id, u.username, u.email, u.first_name, u.full_name, u.password_hash, u.role, u.status, u.must_change_password, u.last_login_at, u.created_at, u.updated_at
+SELECT u.id, u.username, u.email, u.first_name, u.full_name, u.password_hash, u.role, u.status, u.must_change_password, u.last_login_at, u.created_at, u.updated_at, u.totp_secret, u.totp_pending, u.totp_enabled_at, u.totp_last_step
 FROM sessions s
 JOIN users u ON u.id = s.user_id
 WHERE s.id = $1 AND s.expires_at > now()
@@ -526,13 +671,17 @@ func (q *Queries) GetSessionUser(ctx context.Context, id uuid.UUID) (GetSessionU
 		&i.User.LastLoginAt,
 		&i.User.CreatedAt,
 		&i.User.UpdatedAt,
+		&i.User.TotpSecret,
+		&i.User.TotpPending,
+		&i.User.TotpEnabledAt,
+		&i.User.TotpLastStep,
 	)
 	return i, err
 }
 
 const getSettings = `-- name: GetSettings :one
 
-SELECT id, registration_open, updated_at, ip_allowlist_enabled, ip_allowlist, sign_in_channels, alert_new_address, alert_failed_sign_ins, morche_host_added_at FROM app_settings WHERE id
+SELECT id, registration_open, updated_at, ip_allowlist_enabled, ip_allowlist, sign_in_channels, alert_new_address, alert_failed_sign_ins, morche_host_added_at, require_two_factor FROM app_settings WHERE id
 `
 
 // ---- Settings ----
@@ -549,6 +698,7 @@ func (q *Queries) GetSettings(ctx context.Context) (AppSetting, error) {
 		&i.AlertNewAddress,
 		&i.AlertFailedSignIns,
 		&i.MorcheHostAddedAt,
+		&i.RequireTwoFactor,
 	)
 	return i, err
 }
@@ -565,7 +715,7 @@ func (q *Queries) GetStorageWorkspace(ctx context.Context, id uuid.UUID) (uuid.U
 }
 
 const getUser = `-- name: GetUser :one
-SELECT id, username, email, first_name, full_name, password_hash, role, status, must_change_password, last_login_at, created_at, updated_at FROM users WHERE id = $1
+SELECT id, username, email, first_name, full_name, password_hash, role, status, must_change_password, last_login_at, created_at, updated_at, totp_secret, totp_pending, totp_enabled_at, totp_last_step FROM users WHERE id = $1
 `
 
 func (q *Queries) GetUser(ctx context.Context, id uuid.UUID) (User, error) {
@@ -584,12 +734,16 @@ func (q *Queries) GetUser(ctx context.Context, id uuid.UUID) (User, error) {
 		&i.LastLoginAt,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.TotpSecret,
+		&i.TotpPending,
+		&i.TotpEnabledAt,
+		&i.TotpLastStep,
 	)
 	return i, err
 }
 
 const getUserByUsername = `-- name: GetUserByUsername :one
-SELECT id, username, email, first_name, full_name, password_hash, role, status, must_change_password, last_login_at, created_at, updated_at FROM users WHERE lower(username) = lower($1::text)
+SELECT id, username, email, first_name, full_name, password_hash, role, status, must_change_password, last_login_at, created_at, updated_at, totp_secret, totp_pending, totp_enabled_at, totp_last_step FROM users WHERE lower(username) = lower($1::text)
 `
 
 func (q *Queries) GetUserByUsername(ctx context.Context, username string) (User, error) {
@@ -608,6 +762,10 @@ func (q *Queries) GetUserByUsername(ctx context.Context, username string) (User,
 		&i.LastLoginAt,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.TotpSecret,
+		&i.TotpPending,
+		&i.TotpEnabledAt,
+		&i.TotpLastStep,
 	)
 	return i, err
 }
@@ -1075,7 +1233,7 @@ func (q *Queries) ListUserSessions(ctx context.Context, userID uuid.UUID) ([]Ses
 }
 
 const listUsers = `-- name: ListUsers :many
-SELECT id, username, email, first_name, full_name, password_hash, role, status, must_change_password, last_login_at, created_at, updated_at FROM users
+SELECT id, username, email, first_name, full_name, password_hash, role, status, must_change_password, last_login_at, created_at, updated_at, totp_secret, totp_pending, totp_enabled_at, totp_last_step FROM users
 WHERE ($1::text IS NULL OR status = $1::text)
   AND ($2::text IS NULL
        OR username ILIKE '%' || $2::text || '%'
@@ -1112,6 +1270,10 @@ func (q *Queries) ListUsers(ctx context.Context, arg ListUsersParams) ([]User, e
 			&i.LastLoginAt,
 			&i.CreatedAt,
 			&i.UpdatedAt,
+			&i.TotpSecret,
+			&i.TotpPending,
+			&i.TotpEnabledAt,
+			&i.TotpLastStep,
 		); err != nil {
 			return nil, err
 		}
@@ -1360,7 +1522,7 @@ func (q *Queries) PutWorkspaceLogo(ctx context.Context, arg PutWorkspaceLogoPara
 }
 
 const setAllowlistEnabled = `-- name: SetAllowlistEnabled :one
-UPDATE app_settings SET ip_allowlist_enabled = $1, updated_at = now() WHERE id RETURNING id, registration_open, updated_at, ip_allowlist_enabled, ip_allowlist, sign_in_channels, alert_new_address, alert_failed_sign_ins, morche_host_added_at
+UPDATE app_settings SET ip_allowlist_enabled = $1, updated_at = now() WHERE id RETURNING id, registration_open, updated_at, ip_allowlist_enabled, ip_allowlist, sign_in_channels, alert_new_address, alert_failed_sign_ins, morche_host_added_at, require_two_factor
 `
 
 func (q *Queries) SetAllowlistEnabled(ctx context.Context, enabled bool) (AppSetting, error) {
@@ -1376,12 +1538,13 @@ func (q *Queries) SetAllowlistEnabled(ctx context.Context, enabled bool) (AppSet
 		&i.AlertNewAddress,
 		&i.AlertFailedSignIns,
 		&i.MorcheHostAddedAt,
+		&i.RequireTwoFactor,
 	)
 	return i, err
 }
 
 const setRegistrationOpen = `-- name: SetRegistrationOpen :one
-UPDATE app_settings SET registration_open = $1, updated_at = now() WHERE id RETURNING id, registration_open, updated_at, ip_allowlist_enabled, ip_allowlist, sign_in_channels, alert_new_address, alert_failed_sign_ins, morche_host_added_at
+UPDATE app_settings SET registration_open = $1, updated_at = now() WHERE id RETURNING id, registration_open, updated_at, ip_allowlist_enabled, ip_allowlist, sign_in_channels, alert_new_address, alert_failed_sign_ins, morche_host_added_at, require_two_factor
 `
 
 func (q *Queries) SetRegistrationOpen(ctx context.Context, registrationOpen bool) (AppSetting, error) {
@@ -1397,6 +1560,29 @@ func (q *Queries) SetRegistrationOpen(ctx context.Context, registrationOpen bool
 		&i.AlertNewAddress,
 		&i.AlertFailedSignIns,
 		&i.MorcheHostAddedAt,
+		&i.RequireTwoFactor,
+	)
+	return i, err
+}
+
+const setRequireTwoFactor = `-- name: SetRequireTwoFactor :one
+UPDATE app_settings SET require_two_factor = $1, updated_at = now() WHERE id RETURNING id, registration_open, updated_at, ip_allowlist_enabled, ip_allowlist, sign_in_channels, alert_new_address, alert_failed_sign_ins, morche_host_added_at, require_two_factor
+`
+
+func (q *Queries) SetRequireTwoFactor(ctx context.Context, requireTwoFactor string) (AppSetting, error) {
+	row := q.db.QueryRow(ctx, setRequireTwoFactor, requireTwoFactor)
+	var i AppSetting
+	err := row.Scan(
+		&i.ID,
+		&i.RegistrationOpen,
+		&i.UpdatedAt,
+		&i.IpAllowlistEnabled,
+		&i.IpAllowlist,
+		&i.SignInChannels,
+		&i.AlertNewAddress,
+		&i.AlertFailedSignIns,
+		&i.MorcheHostAddedAt,
+		&i.RequireTwoFactor,
 	)
 	return i, err
 }
@@ -1408,9 +1594,10 @@ UPDATE app_settings SET
     sign_in_channels = $3,
     alert_new_address = $4,
     alert_failed_sign_ins = $5,
+    require_two_factor = $6,
     updated_at = now()
 WHERE id
-RETURNING id, registration_open, updated_at, ip_allowlist_enabled, ip_allowlist, sign_in_channels, alert_new_address, alert_failed_sign_ins, morche_host_added_at
+RETURNING id, registration_open, updated_at, ip_allowlist_enabled, ip_allowlist, sign_in_channels, alert_new_address, alert_failed_sign_ins, morche_host_added_at, require_two_factor
 `
 
 type SetSecuritySettingsParams struct {
@@ -1419,6 +1606,7 @@ type SetSecuritySettingsParams struct {
 	SignInChannels     []uuid.UUID `json:"sign_in_channels"`
 	AlertNewAddress    bool        `json:"alert_new_address"`
 	AlertFailedSignIns bool        `json:"alert_failed_sign_ins"`
+	RequireTwoFactor   string      `json:"require_two_factor"`
 }
 
 func (q *Queries) SetSecuritySettings(ctx context.Context, arg SetSecuritySettingsParams) (AppSetting, error) {
@@ -1428,6 +1616,7 @@ func (q *Queries) SetSecuritySettings(ctx context.Context, arg SetSecuritySettin
 		arg.SignInChannels,
 		arg.AlertNewAddress,
 		arg.AlertFailedSignIns,
+		arg.RequireTwoFactor,
 	)
 	var i AppSetting
 	err := row.Scan(
@@ -1440,8 +1629,25 @@ func (q *Queries) SetSecuritySettings(ctx context.Context, arg SetSecuritySettin
 		&i.AlertNewAddress,
 		&i.AlertFailedSignIns,
 		&i.MorcheHostAddedAt,
+		&i.RequireTwoFactor,
 	)
 	return i, err
+}
+
+const setTotpPending = `-- name: SetTotpPending :exec
+
+UPDATE users SET totp_pending = $1, updated_at = now() WHERE id = $2
+`
+
+type SetTotpPendingParams struct {
+	Pending []byte    `json:"pending"`
+	ID      uuid.UUID `json:"id"`
+}
+
+// ---- Two-step sign-in ----
+func (q *Queries) SetTotpPending(ctx context.Context, arg SetTotpPendingParams) error {
+	_, err := q.db.Exec(ctx, setTotpPending, arg.Pending, arg.ID)
+	return err
 }
 
 const setUserGroups = `-- name: SetUserGroups :exec
@@ -1467,7 +1673,7 @@ func (q *Queries) SetUserGroups(ctx context.Context, arg SetUserGroupsParams) er
 const setUserPassword = `-- name: SetUserPassword :one
 UPDATE users SET password_hash = $1, must_change_password = $2, updated_at = now()
 WHERE id = $3
-RETURNING id, username, email, first_name, full_name, password_hash, role, status, must_change_password, last_login_at, created_at, updated_at
+RETURNING id, username, email, first_name, full_name, password_hash, role, status, must_change_password, last_login_at, created_at, updated_at, totp_secret, totp_pending, totp_enabled_at, totp_last_step
 `
 
 type SetUserPasswordParams struct {
@@ -1492,12 +1698,16 @@ func (q *Queries) SetUserPassword(ctx context.Context, arg SetUserPasswordParams
 		&i.LastLoginAt,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.TotpSecret,
+		&i.TotpPending,
+		&i.TotpEnabledAt,
+		&i.TotpLastStep,
 	)
 	return i, err
 }
 
 const setUserRole = `-- name: SetUserRole :one
-UPDATE users SET role = $1, updated_at = now() WHERE id = $2 RETURNING id, username, email, first_name, full_name, password_hash, role, status, must_change_password, last_login_at, created_at, updated_at
+UPDATE users SET role = $1, updated_at = now() WHERE id = $2 RETURNING id, username, email, first_name, full_name, password_hash, role, status, must_change_password, last_login_at, created_at, updated_at, totp_secret, totp_pending, totp_enabled_at, totp_last_step
 `
 
 type SetUserRoleParams struct {
@@ -1521,12 +1731,16 @@ func (q *Queries) SetUserRole(ctx context.Context, arg SetUserRoleParams) (User,
 		&i.LastLoginAt,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.TotpSecret,
+		&i.TotpPending,
+		&i.TotpEnabledAt,
+		&i.TotpLastStep,
 	)
 	return i, err
 }
 
 const setUserStatus = `-- name: SetUserStatus :one
-UPDATE users SET status = $1, updated_at = now() WHERE id = $2 RETURNING id, username, email, first_name, full_name, password_hash, role, status, must_change_password, last_login_at, created_at, updated_at
+UPDATE users SET status = $1, updated_at = now() WHERE id = $2 RETURNING id, username, email, first_name, full_name, password_hash, role, status, must_change_password, last_login_at, created_at, updated_at, totp_secret, totp_pending, totp_enabled_at, totp_last_step
 `
 
 type SetUserStatusParams struct {
@@ -1550,12 +1764,16 @@ func (q *Queries) SetUserStatus(ctx context.Context, arg SetUserStatusParams) (U
 		&i.LastLoginAt,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.TotpSecret,
+		&i.TotpPending,
+		&i.TotpEnabledAt,
+		&i.TotpLastStep,
 	)
 	return i, err
 }
 
 const setUsername = `-- name: SetUsername :one
-UPDATE users SET username = $1, updated_at = now() WHERE id = $2 RETURNING id, username, email, first_name, full_name, password_hash, role, status, must_change_password, last_login_at, created_at, updated_at
+UPDATE users SET username = $1, updated_at = now() WHERE id = $2 RETURNING id, username, email, first_name, full_name, password_hash, role, status, must_change_password, last_login_at, created_at, updated_at, totp_secret, totp_pending, totp_enabled_at, totp_last_step
 `
 
 type SetUsernameParams struct {
@@ -1579,6 +1797,10 @@ func (q *Queries) SetUsername(ctx context.Context, arg SetUsernameParams) (User,
 		&i.LastLoginAt,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.TotpSecret,
+		&i.TotpPending,
+		&i.TotpEnabledAt,
+		&i.TotpLastStep,
 	)
 	return i, err
 }
@@ -1654,7 +1876,7 @@ func (q *Queries) UpdateGroup(ctx context.Context, arg UpdateGroupParams) (UserG
 const updateUserProfile = `-- name: UpdateUserProfile :one
 UPDATE users SET email = $1, first_name = $2, full_name = $3, updated_at = now()
 WHERE id = $4
-RETURNING id, username, email, first_name, full_name, password_hash, role, status, must_change_password, last_login_at, created_at, updated_at
+RETURNING id, username, email, first_name, full_name, password_hash, role, status, must_change_password, last_login_at, created_at, updated_at, totp_secret, totp_pending, totp_enabled_at, totp_last_step
 `
 
 type UpdateUserProfileParams struct {
@@ -1685,6 +1907,10 @@ func (q *Queries) UpdateUserProfile(ctx context.Context, arg UpdateUserProfilePa
 		&i.LastLoginAt,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.TotpSecret,
+		&i.TotpPending,
+		&i.TotpEnabledAt,
+		&i.TotpLastStep,
 	)
 	return i, err
 }
@@ -1773,6 +1999,42 @@ func (q *Queries) UpsertGrant(ctx context.Context, arg UpsertGrantParams) (Acces
 		&i.AppID,
 	)
 	return i, err
+}
+
+const useRecoveryCode = `-- name: UseRecoveryCode :execrows
+UPDATE user_recovery_codes SET used_at = now()
+WHERE user_id = $1 AND code_hash = $2 AND used_at IS NULL
+`
+
+type UseRecoveryCodeParams struct {
+	UserID   uuid.UUID `json:"user_id"`
+	CodeHash []byte    `json:"code_hash"`
+}
+
+func (q *Queries) UseRecoveryCode(ctx context.Context, arg UseRecoveryCodeParams) (int64, error) {
+	result, err := q.db.Exec(ctx, useRecoveryCode, arg.UserID, arg.CodeHash)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const useTotpStep = `-- name: UseTotpStep :execrows
+UPDATE users SET totp_last_step = $1 WHERE id = $2 AND totp_last_step < $1
+`
+
+type UseTotpStepParams struct {
+	Step int64     `json:"step"`
+	ID   uuid.UUID `json:"id"`
+}
+
+// Takes a code's time step only once: 0 rows = it (or a later one) was used.
+func (q *Queries) UseTotpStep(ctx context.Context, arg UseTotpStepParams) (int64, error) {
+	result, err := q.db.Exec(ctx, useTotpStep, arg.Step, arg.ID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const userStatusCounts = `-- name: UserStatusCounts :many

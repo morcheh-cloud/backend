@@ -33,6 +33,7 @@ type Querier interface {
 	AddMonitorDay(ctx context.Context, arg AddMonitorDayParams) error
 	AddMonitorLocation(ctx context.Context, arg AddMonitorLocationParams) error
 	AddProxyChange(ctx context.Context, arg AddProxyChangeParams) error
+	AddRecoveryCodes(ctx context.Context, arg AddRecoveryCodesParams) error
 	AddServerTags(ctx context.Context, arg AddServerTagsParams) (int64, error)
 	// Whether a mute covers this rule on this target right now.
 	AlertMuted(ctx context.Context, arg AlertMutedParams) (bool, error)
@@ -106,6 +107,7 @@ type Querier interface {
 	CountDockerAutoUpdateEvents(ctx context.Context, workspaceID uuid.UUID) ([]CountDockerAutoUpdateEventsRow, error)
 	CountLogArchives(ctx context.Context, arg CountLogArchivesParams) (int64, error)
 	CountPitrRuns(ctx context.Context, databaseID uuid.UUID) (int64, error)
+	CountRecoveryCodes(ctx context.Context, userID uuid.UUID) (CountRecoveryCodesRow, error)
 	CountRestores(ctx context.Context, databaseID uuid.UUID) (int64, error)
 	CountScheduleRuns(ctx context.Context, arg CountScheduleRunsParams) (int64, error)
 	CountScriptRuns(ctx context.Context, arg CountScriptRunsParams) (int64, error)
@@ -114,6 +116,8 @@ type Querier interface {
 	CountServers(ctx context.Context, arg CountServersParams) (CountServersRow, error)
 	CountSoftwareRuns(ctx context.Context, arg CountSoftwareRunsParams) (int64, error)
 	CountTerminalRecordings(ctx context.Context, arg CountTerminalRecordingsParams) (int32, error)
+	// Active people, and how many of them (and of the admins) have it on.
+	CountTwoFactor(ctx context.Context) (CountTwoFactorRow, error)
 	CountUserApiTokens(ctx context.Context, userID uuid.UUID) (int64, error)
 	CountUserSessions(ctx context.Context, userID uuid.UUID) (int32, error)
 	CountUsers(ctx context.Context) (int32, error)
@@ -271,6 +275,7 @@ type Querier interface {
 	DeleteProxy(ctx context.Context, id uuid.UUID) error
 	DeleteProxyHost(ctx context.Context, arg DeleteProxyHostParams) error
 	DeleteProxyHosts(ctx context.Context, proxyID uuid.UUID) error
+	DeleteRecoveryCodes(ctx context.Context, userID uuid.UUID) error
 	DeleteSNMPCredential(ctx context.Context, arg DeleteSNMPCredentialParams) (int64, error)
 	DeleteSchedule(ctx context.Context, id uuid.UUID) (int64, error)
 	DeleteScheduleRun(ctx context.Context, id uuid.UUID) (int64, error)
@@ -294,6 +299,7 @@ type Querier interface {
 	DeleteWebhook(ctx context.Context, id uuid.UUID) error
 	DeleteWorkspace(ctx context.Context, id uuid.UUID) (int64, error)
 	DeleteWorkspaceLogo(ctx context.Context, workspaceID uuid.UUID) error
+	DisableTotp(ctx context.Context, id uuid.UUID) (User, error)
 	DiscoveryCloudAccounts(ctx context.Context, workspaceID uuid.UUID) ([]CloudAccount, error)
 	DiscoveryDNSServers(ctx context.Context, workspaceID uuid.UUID) ([]DnsServer, error)
 	DiscoveryDatabases(ctx context.Context, workspaceID uuid.UUID) ([]DiscoveryDatabasesRow, error)
@@ -323,6 +329,8 @@ type Querier interface {
 	DueDockerAutoUpdates(ctx context.Context) ([]DockerAutoUpdate, error)
 	DueDockerGitSources(ctx context.Context) ([]DockerGitSource, error)
 	DueLogArchivePolicies(ctx context.Context) ([]LogArchivePolicy, error)
+	// The pending secret becomes the one in force.
+	EnableTotp(ctx context.Context, arg EnableTotpParams) (User, error)
 	// Every enabled rule that watches containers or the Docker engine.
 	EnabledContainerAlertRules(ctx context.Context) ([]AlertRule, error)
 	EnabledDockerAutoUpdatesWithoutNext(ctx context.Context) ([]DockerAutoUpdate, error)
@@ -1072,6 +1080,7 @@ type Querier interface {
 	SetPitrRunRestore(ctx context.Context, arg SetPitrRunRestoreParams) error
 	SetPitrState(ctx context.Context, arg SetPitrStateParams) error
 	SetRegistrationOpen(ctx context.Context, registrationOpen bool) (AppSetting, error)
+	SetRequireTwoFactor(ctx context.Context, requireTwoFactor string) (AppSetting, error)
 	SetRestoreJob(ctx context.Context, arg SetRestoreJobParams) error
 	SetRestoreSafety(ctx context.Context, arg SetRestoreSafetyParams) error
 	SetSNMPCredentialUse(ctx context.Context, arg SetSNMPCredentialUseParams) error
@@ -1100,6 +1109,8 @@ type Querier interface {
 	SetStorageSyncRunJob(ctx context.Context, arg SetStorageSyncRunJobParams) error
 	SetStorageTunnel(ctx context.Context, arg SetStorageTunnelParams) error
 	SetTerminalRecordingSettings(ctx context.Context, arg SetTerminalRecordingSettingsParams) (TerminalRecordingSetting, error)
+	// ---- Two-step sign-in ----
+	SetTotpPending(ctx context.Context, arg SetTotpPendingParams) error
 	// Replaces the groups of one user (approving someone, editing them).
 	SetUserGroups(ctx context.Context, arg SetUserGroupsParams) error
 	SetUserPassword(ctx context.Context, arg SetUserPasswordParams) (User, error)
@@ -1223,6 +1234,9 @@ type Querier interface {
 	UpsertPitr(ctx context.Context, arg UpsertPitrParams) (DatabasePitr, error)
 	// The machines a platform has now, as a JSON array of rows.
 	UpsertVMGuests(ctx context.Context, arg UpsertVMGuestsParams) error
+	UseRecoveryCode(ctx context.Context, arg UseRecoveryCodeParams) (int64, error)
+	// Takes a code's time step only once: 0 rows = it (or a later one) was used.
+	UseTotpStep(ctx context.Context, arg UseTotpStepParams) (int64, error)
 	UserStatusCounts(ctx context.Context) ([]UserStatusCountsRow, error)
 	// A workspace's servers a scan can reach now.
 	WorkspaceServersToScan(ctx context.Context, workspaceID uuid.UUID) ([]uuid.UUID, error)

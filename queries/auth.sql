@@ -114,6 +114,7 @@ UPDATE app_settings SET
     sign_in_channels = @sign_in_channels,
     alert_new_address = @alert_new_address,
     alert_failed_sign_ins = @alert_failed_sign_ins,
+    require_two_factor = @require_two_factor,
     updated_at = now()
 WHERE id
 RETURNING *;
@@ -323,3 +324,51 @@ DELETE FROM access_grants WHERE id = $1;
 -- name: ListPrincipalUsers :many
 -- People an owner can give access to.
 SELECT id, username, full_name FROM users WHERE status = 'active' ORDER BY lower(full_name), id;
+
+-- ---- Two-step sign-in ----
+
+-- name: SetTotpPending :exec
+UPDATE users SET totp_pending = @pending, updated_at = now() WHERE id = @id;
+
+-- name: EnableTotp :one
+-- The pending secret becomes the one in force.
+UPDATE users SET totp_secret = totp_pending, totp_pending = NULL, totp_enabled_at = now(),
+    totp_last_step = @last_step, updated_at = now()
+WHERE id = @id AND totp_pending IS NOT NULL
+RETURNING *;
+
+-- name: DisableTotp :one
+UPDATE users SET totp_secret = NULL, totp_pending = NULL, totp_enabled_at = NULL,
+    totp_last_step = 0, updated_at = now()
+WHERE id = $1
+RETURNING *;
+
+-- name: UseTotpStep :execrows
+-- Takes a code's time step only once: 0 rows = it (or a later one) was used.
+UPDATE users SET totp_last_step = @step WHERE id = @id AND totp_last_step < @step;
+
+-- name: DeleteRecoveryCodes :exec
+DELETE FROM user_recovery_codes WHERE user_id = $1;
+
+-- name: AddRecoveryCodes :exec
+INSERT INTO user_recovery_codes (user_id, code_hash)
+SELECT @user_id, unnest(@hashes::bytea[]);
+
+-- name: UseRecoveryCode :execrows
+UPDATE user_recovery_codes SET used_at = now()
+WHERE user_id = @user_id AND code_hash = @code_hash AND used_at IS NULL;
+
+-- name: CountRecoveryCodes :one
+SELECT count(*) FILTER (WHERE used_at IS NULL)::int AS left_count, count(*)::int AS total
+FROM user_recovery_codes WHERE user_id = $1;
+
+-- name: SetRequireTwoFactor :one
+UPDATE app_settings SET require_two_factor = @require_two_factor, updated_at = now() WHERE id RETURNING *;
+
+-- name: CountTwoFactor :one
+-- Active people, and how many of them (and of the admins) have it on.
+SELECT count(*)::int AS active,
+       count(*) FILTER (WHERE totp_enabled_at IS NOT NULL)::int AS with_it,
+       count(*) FILTER (WHERE role = 'admin')::int AS admins,
+       count(*) FILTER (WHERE role = 'admin' AND totp_enabled_at IS NOT NULL)::int AS admins_with_it
+FROM users WHERE status = 'active';

@@ -195,17 +195,26 @@ var policies = map[string]policy{
 	"delete-asset-note": onAsset(auth.Viewer),
 
 	// Signing in.
-	"get-auth-state":  public,
-	"auth-setup":      public,
-	"auth-register":   public,
-	"auth-login":      public,
-	"auth-demo":       public,
-	"auth-logout":     session,
-	"auth-logout-all": session,
-	"get-me":          session,
-	"change-password": session,
-	"update-me":       active,
-	"get-my-access":   active,
+	"get-auth-state": public,
+	"auth-setup":     public,
+	"auth-register":  public,
+	"auth-login":     public,
+	// The code after the password; the attempt is named by its own cookie.
+	"auth-login-two-factor": public,
+	// Two-step sign-in: session, so someone the panel makes turn it on can.
+	"get-two-factor":         session,
+	"setup-two-factor":       session,
+	"enable-two-factor":      session,
+	"disable-two-factor":     session,
+	"new-recovery-codes":     session,
+	"admin-reset-two-factor": admin,
+	"auth-demo":              public,
+	"auth-logout":            session,
+	"auth-logout-all":        session,
+	"get-me":                 session,
+	"change-password":        session,
+	"update-me":              active,
+	"get-my-access":          active,
 
 	// API tokens: your own; admins see and revoke anyone's. A token can't
 	// call any of these (tokenRefused).

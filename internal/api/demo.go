@@ -19,8 +19,13 @@ var demoRefused = map[string]bool{
 	// uses it, behind SETUP_TOKEN.)
 	"auth-register": true,
 	// The shared account itself: its password, profile and sessions.
-	"change-password":       true,
-	"update-me":             true,
+	"change-password": true,
+	"update-me":       true,
+	// One visitor's app would lock every other visitor out.
+	"setup-two-factor":      true,
+	"enable-two-factor":     true,
+	"disable-two-factor":    true,
+	"new-recovery-codes":    true,
 	"auth-logout-all":       true,
 	"end-my-session":        true,
 	"end-my-other-sessions": true,

@@ -79,11 +79,13 @@ func build(cfg *config.Config, db *pgxpool.Pool, rdb *cache.Cache, box *secrets.
 	terms := terminal.NewManager(cfg.TerminalDetachedTimeout)
 	a := newAuthz(cfg, db, rdb, runner, terms)
 	a.events = events.New()
+	a.box = box
 	// Before any Register: an operation takes the middlewares in place then.
 	api.UseMiddleware(a.middleware(api))
 
 	registerHealth(api, db, rdb)
 	registerAuth(api, a)
+	registerTwoFactor(api, a)
 	registerDemo(api, a)
 	registerAPITokens(api, a)
 	registerEvents(api)

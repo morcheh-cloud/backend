@@ -26,7 +26,8 @@ import (
 const resetAdminUsage = `Usage: server reset-admin [flags]
 
 Sets a new password on an admin account, for when nobody can sign in to do it
-from the panel. Unblocks the account and signs it out everywhere. Run it where
+from the panel. Unblocks the account, turns off its two-step sign-in and
+signs it out everywhere. Run it where
 the server's environment is (DATABASE_URL, .env). The server can stay running.
 
 The password is asked for twice, or read from one line of stdin when piped. It
@@ -127,6 +128,15 @@ func resetAdmin(args []string) error {
 	if err := q.DeleteUserSessions(ctx, target.ID); err != nil {
 		return err
 	}
+	// Locked out is often a lost phone: the app code goes with the password.
+	if target.TotpEnabledAt != nil {
+		if _, err := q.DisableTotp(ctx, target.ID); err != nil {
+			return err
+		}
+		if err := q.DeleteRecoveryCodes(ctx, target.ID); err != nil {
+			return err
+		}
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return err
 	}
@@ -137,6 +147,9 @@ func resetAdmin(args []string) error {
 	}
 	if target.Status != "active" {
 		fmt.Println("The account was blocked and is active again.")
+	}
+	if target.TotpEnabledAt != nil {
+		fmt.Println("Two-step sign-in was turned off; set it up again under Account.")
 	}
 	if *temporary {
 		fmt.Println("A new password has to be chosen at next sign-in.")

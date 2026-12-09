@@ -234,6 +234,7 @@ type AppSetting struct {
 	AlertNewAddress    bool        `json:"alert_new_address"`
 	AlertFailedSignIns bool        `json:"alert_failed_sign_ins"`
 	MorcheHostAddedAt  *time.Time  `json:"morche_host_added_at"`
+	RequireTwoFactor   string      `json:"require_two_factor"`
 }
 
 type Asset struct {
@@ -1996,6 +1997,10 @@ type User struct {
 	LastLoginAt        *time.Time `json:"last_login_at"`
 	CreatedAt          time.Time  `json:"created_at"`
 	UpdatedAt          time.Time  `json:"updated_at"`
+	TotpSecret         []byte     `json:"totp_secret"`
+	TotpPending        []byte     `json:"totp_pending"`
+	TotpEnabledAt      *time.Time `json:"totp_enabled_at"`
+	TotpLastStep       int64      `json:"totp_last_step"`
 }
 
 type UserGroup struct {
@@ -2004,6 +2009,14 @@ type UserGroup struct {
 	Description string    `json:"description"`
 	CreatedAt   time.Time `json:"created_at"`
 	UpdatedAt   time.Time `json:"updated_at"`
+}
+
+type UserRecoveryCode struct {
+	ID        uuid.UUID  `json:"id"`
+	UserID    uuid.UUID  `json:"user_id"`
+	CodeHash  []byte     `json:"code_hash"`
+	UsedAt    *time.Time `json:"used_at"`
+	CreatedAt time.Time  `json:"created_at"`
 }
 
 type VmGuest struct {

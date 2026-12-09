@@ -43,6 +43,12 @@ var tokenRefused = map[string]bool{
 	"auth-logout-all": true,
 	"change-password": true,
 	"update-me":       true,
+	// Two-step sign-in.
+	"get-two-factor":     true,
+	"setup-two-factor":   true,
+	"enable-two-factor":  true,
+	"disable-two-factor": true,
+	"new-recovery-codes": true,
 	// Sessions and sign-in security.
 	"list-my-sessions":         true,
 	"end-my-session":           true,

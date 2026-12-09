@@ -268,7 +268,7 @@ type SignInEntry struct {
 	Device      string     `json:"device"`
 	DeviceKind  string     `json:"device_kind" enum:"desktop,phone,tablet,other"`
 	Kind        string     `json:"kind" enum:"signed_in,failed,signed_out,ended"`
-	Reason      string     `json:"reason" doc:"failed: unknown_user, wrong_password, blocked_account, address_not_allowed. signed_out: everywhere. ended: by_self, by_admin, by_admin_everywhere, not_me, password_changed."`
+	Reason      string     `json:"reason" doc:"failed: unknown_user, wrong_password, wrong_code, blocked_account, address_not_allowed. signed_in: recovery_code (a recovery code was used instead of the app). signed_out: everywhere. ended: by_self, by_admin, by_admin_everywhere, not_me, password_changed."`
 	NewAddress  bool       `json:"new_address" doc:"A sign-in from a network this account hadn't used."`
 	SessionID   string     `json:"session_id,omitempty"`
 	SessionOpen bool       `json:"session_open" doc:"The session it started is still signed in."`
@@ -350,6 +350,7 @@ type SecuritySettingsBody struct {
 	SignInChannels     []string     `json:"sign_in_channels" maxItems:"20" doc:"Notification channels that get sign-in alerts."`
 	AlertNewAddress    bool         `json:"alert_new_address"`
 	AlertFailedSignIns bool         `json:"alert_failed_sign_ins"`
+	RequireTwoFactor   string       `json:"require_two_factor" enum:"off,admins,everyone" doc:"Who must sign in with an authenticator app too."`
 }
 
 type SecuritySettings struct {
@@ -358,10 +359,18 @@ type SecuritySettings struct {
 	YourAddressAllowed bool              `json:"your_address_allowed" doc:"Whether it's in the saved list."`
 	YourAddressPrivate bool              `json:"your_address_private" doc:"A private address: the panel probably sees a proxy, not you."`
 	TrustProxy         bool              `json:"trust_proxy" doc:"The backend reads the client address from X-Forwarded-For (TRUST_PROXY)."`
+	TwoFactorCounts    TwoFactorCounts   `json:"two_factor_counts" doc:"Active people with two-step sign-in on."`
 	Channels           []SecurityChannel `json:"channels" doc:"Every notification channel there is, to pick from."`
 }
 
 type SecuritySettingsOutput struct{ Body SecuritySettings }
+
+type TwoFactorCounts struct {
+	Active       int `json:"active"`
+	WithIt       int `json:"with_it"`
+	Admins       int `json:"admins"`
+	AdminsWithIt int `json:"admins_with_it"`
+}
 
 // ---- Endpoints ----
 
@@ -571,6 +580,9 @@ func registerSignIns(api huma.API, a *authz) {
 				return nil, fieldError("body.allowlist", fmt.Sprintf("Your own address (%s) isn't in the list: saving would lock you out. Add it first.", ip), nil)
 			}
 		}
+		if err := checkRequireTwoFactor(b.RequireTwoFactor, principalOf(ctx).User); err != nil {
+			return nil, err
+		}
 		channels := make([]uuid.UUID, 0, len(b.SignInChannels))
 		for i, raw := range b.SignInChannels {
 			id, err := uuid.Parse(raw)
@@ -588,6 +600,7 @@ func registerSignIns(api huma.API, a *authz) {
 		st, err := a.q.SetSecuritySettings(ctx, sqlc.SetSecuritySettingsParams{
 			IpAllowlistEnabled: b.AllowlistEnabled, IpAllowlist: list, SignInChannels: channels,
 			AlertNewAddress: b.AlertNewAddress, AlertFailedSignIns: b.AlertFailedSignIns,
+			RequireTwoFactor: b.RequireTwoFactor,
 		})
 		if err != nil {
 			return nil, internalError(err)
@@ -698,6 +711,12 @@ func (a *authz) securityOut(ctx context.Context, st sqlc.AppSetting) (*SecurityS
 	}
 	out.Body.AlertNewAddress = st.AlertNewAddress
 	out.Body.AlertFailedSignIns = st.AlertFailedSignIns
+	out.Body.RequireTwoFactor = st.RequireTwoFactor
+	tf, err := a.q.CountTwoFactor(ctx)
+	if err != nil {
+		return nil, internalError(err)
+	}
+	out.Body.TwoFactorCounts = TwoFactorCounts{Active: int(tf.Active), WithIt: int(tf.WithIt), Admins: int(tf.Admins), AdminsWithIt: int(tf.AdminsWithIt)}
 	out.Body.YourAddress = ip
 	out.Body.YourAddressAllowed = (&allowlist{on: true, prefixes: saved.prefixes}).allows(ip)
 	out.Body.YourAddressPrivate = privateAddress(ip)

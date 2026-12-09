@@ -31,6 +31,8 @@ type PanelUser struct {
 	Role               string     `json:"role" enum:"admin,member"`
 	Status             string     `json:"status" enum:"pending,active,blocked"`
 	MustChangePassword bool       `json:"must_change_password"`
+	TwoFactor          bool       `json:"two_factor" doc:"Signs in with an authenticator app too."`
+	MustSetUpTwoFactor bool       `json:"must_set_up_two_factor" doc:"The panel requires two-step sign-in and it isn't on yet: nothing else works until it is."`
 	LastLoginAt        *time.Time `json:"last_login_at,omitempty"`
 	CreatedAt          time.Time  `json:"created_at"`
 	// Only in the admin screens.
@@ -42,6 +44,7 @@ func toPanelUser(u sqlc.User) PanelUser {
 		ID: u.ID.String(), Username: u.Username, Email: u.Email,
 		FirstName: u.FirstName, FullName: u.FullName,
 		Role: u.Role, Status: u.Status, MustChangePassword: u.MustChangePassword,
+		TwoFactor:   u.TotpEnabledAt != nil,
 		LastLoginAt: u.LastLoginAt, CreatedAt: u.CreatedAt,
 	}
 }
@@ -407,7 +410,8 @@ func registerAuth(api huma.API, a *authz) {
 	huma.Register(api, huma.Operation{
 		OperationID: "auth-login", Method: http.MethodPost, Path: "/auth/login",
 		Summary: "Sign in", Tags: tags,
-	}, func(ctx context.Context, in *AuthLoginInput) (*SignedInOutput, error) {
+		Description: "With two-step sign-in on, a right password answers two_factor_required and a short-lived cookie: finish at /auth/login/two-factor.",
+	}, func(ctx context.Context, in *AuthLoginInput) (*AuthLoginOutput, error) {
 		name := strings.ToLower(strings.TrimSpace(in.Body.Username))
 		cl := clientOf(ctx)
 		ip := cl.ip
@@ -463,14 +467,24 @@ func registerAuth(api huma.API, a *authz) {
 		if err := a.q.DeleteExpiredSessions(ctx); err != nil {
 			slog.Warn("delete expired sessions", "error", err)
 		}
+		if u.TotpEnabledAt != nil {
+			c, err := a.startChallenge(ctx, u, in.Body.Remember)
+			if err != nil {
+				return nil, internalError(err)
+			}
+			return &AuthLoginOutput{SetCookie: []http.Cookie{c}, Body: AuthLoginResult{TwoFactorRequired: true}}, nil
+		}
 		if err := a.q.TouchUserLogin(ctx, u.ID); err != nil {
 			slog.Warn("touch login", "error", err)
 		}
 		newAddress := a.isNewAddress(ctx, u.ID, ip)
-		out := &SignedInOutput{Body: toPanelUser(u)}
-		if out.SetCookie, err = a.signedIn(ctx, a.q, u, in.Body.Remember, newAddress); err != nil {
+		me := a.panelUser(u)
+		out := &AuthLoginOutput{Body: AuthLoginResult{User: &me}}
+		c, err := a.signedIn(ctx, a.q, u, in.Body.Remember, newAddress)
+		if err != nil {
 			return nil, internalError(err)
 		}
+		out.SetCookie = []http.Cookie{c}
 		if newAddress {
 			a.alertNewAddress(u, ip, cl.userAgent)
 		}
@@ -513,7 +527,7 @@ func registerAuth(api huma.API, a *authz) {
 		OperationID: "get-me", Method: http.MethodGet, Path: "/auth/me",
 		Summary: "The signed-in user", Tags: tags,
 	}, func(ctx context.Context, _ *struct{}) (*MeOutput, error) {
-		return &MeOutput{Body: toPanelUser(principalOf(ctx).User)}, nil
+		return &MeOutput{Body: a.panelUser(principalOf(ctx).User)}, nil
 	})
 
 	huma.Register(api, huma.Operation{
