@@ -288,20 +288,46 @@ type Asset struct {
 }
 
 type AssetDiscovery struct {
-	ID          uuid.UUID  `json:"id"`
-	WorkspaceID uuid.UUID  `json:"workspace_id"`
-	Key         string     `json:"key"`
-	Kind        string     `json:"kind"`
-	Title       string     `json:"title"`
-	Detail      string     `json:"detail"`
-	Source      string     `json:"source"`
-	ServerID    *uuid.UUID `json:"server_id"`
-	Data        []byte     `json:"data"`
-	State       string     `json:"state"`
-	AssetID     *uuid.UUID `json:"asset_id"`
-	Gone        bool       `json:"gone"`
-	FirstSeen   time.Time  `json:"first_seen"`
-	LastSeen    time.Time  `json:"last_seen"`
+	ID            uuid.UUID  `json:"id"`
+	WorkspaceID   uuid.UUID  `json:"workspace_id"`
+	Key           string     `json:"key"`
+	Kind          string     `json:"kind"`
+	Title         string     `json:"title"`
+	Detail        string     `json:"detail"`
+	Source        string     `json:"source"`
+	ServerID      *uuid.UUID `json:"server_id"`
+	Data          []byte     `json:"data"`
+	State         string     `json:"state"`
+	AssetID       *uuid.UUID `json:"asset_id"`
+	Gone          bool       `json:"gone"`
+	FirstSeen     time.Time  `json:"first_seen"`
+	LastSeen      time.Time  `json:"last_seen"`
+	AlsoKeys      []string   `json:"also_keys"`
+	Changes       []byte     `json:"changes"`
+	ChangedAt     *time.Time `json:"changed_at"`
+	ChangesSeenAt *time.Time `json:"changes_seen_at"`
+	RuleID        *uuid.UUID `json:"rule_id"`
+	HandledBy     string     `json:"handled_by"`
+	HandledAt     *time.Time `json:"handled_at"`
+}
+
+type AssetDiscoveryRule struct {
+	ID           uuid.UUID   `json:"id"`
+	WorkspaceID  uuid.UUID   `json:"workspace_id"`
+	Position     int32       `json:"position"`
+	Name         string      `json:"name"`
+	Enabled      bool        `json:"enabled"`
+	Action       string      `json:"action"`
+	Kinds        []string    `json:"kinds"`
+	Sources      []string    `json:"sources"`
+	ServerIds    []uuid.UUID `json:"server_ids"`
+	Pattern      string      `json:"pattern"`
+	Exposure     string      `json:"exposure"`
+	OwnerUserID  *uuid.UUID  `json:"owner_user_id"`
+	OwnerGroupID *uuid.UUID  `json:"owner_group_id"`
+	Environment  string      `json:"environment"`
+	CreatedAt    time.Time   `json:"created_at"`
+	DeviceTypes  []string    `json:"device_types"`
 }
 
 type AssetEvent struct {
@@ -362,6 +388,8 @@ type AssetSetting struct {
 	NotifyOwners    bool        `json:"notify_owners"`
 	LastDiscoveryAt *time.Time  `json:"last_discovery_at"`
 	UpdatedAt       time.Time   `json:"updated_at"`
+	Sources         []byte      `json:"sources"`
+	SourceState     []byte      `json:"source_state"`
 }
 
 type AssetSource struct {
@@ -1308,6 +1336,46 @@ type MonitorLocation struct {
 	CreatedAt     time.Time  `json:"created_at"`
 }
 
+type NetworkController struct {
+	ID            uuid.UUID  `json:"id"`
+	WorkspaceID   uuid.UUID  `json:"workspace_id"`
+	Name          string     `json:"name"`
+	Kind          string     `json:"kind"`
+	Url           string     `json:"url"`
+	Username      string     `json:"username"`
+	PasswordEnc   []byte     `json:"password_enc"`
+	Site          string     `json:"site"`
+	ViaServerID   *uuid.UUID `json:"via_server_id"`
+	AllowInternal bool       `json:"allow_internal"`
+	VerifyTls     bool       `json:"verify_tls"`
+	Enabled       bool       `json:"enabled"`
+	LastRunAt     *time.Time `json:"last_run_at"`
+	LastOk        bool       `json:"last_ok"`
+	LastProblem   string     `json:"last_problem"`
+	LastSummary   string     `json:"last_summary"`
+	CreatedAt     time.Time  `json:"created_at"`
+	UpdatedAt     time.Time  `json:"updated_at"`
+}
+
+type NetworkScan struct {
+	ID          uuid.UUID  `json:"id"`
+	WorkspaceID uuid.UUID  `json:"workspace_id"`
+	Name        string     `json:"name"`
+	Enabled     bool       `json:"enabled"`
+	ServerID    uuid.UUID  `json:"server_id"`
+	Cidrs       []string   `json:"cidrs"`
+	Intensity   string     `json:"intensity"`
+	Fingerprint bool       `json:"fingerprint"`
+	Broadcast   bool       `json:"broadcast"`
+	Snmp        bool       `json:"snmp"`
+	LastRunAt   *time.Time `json:"last_run_at"`
+	LastOk      bool       `json:"last_ok"`
+	LastProblem string     `json:"last_problem"`
+	LastFound   int32      `json:"last_found"`
+	CreatedAt   time.Time  `json:"created_at"`
+	UpdatedAt   time.Time  `json:"updated_at"`
+}
+
 type NotificationChannel struct {
 	ID            uuid.UUID  `json:"id"`
 	WorkspaceID   uuid.UUID  `json:"workspace_id"`
@@ -1663,6 +1731,24 @@ type SignIn struct {
 	ByName     string     `json:"by_name"`
 	Answer     string     `json:"answer"`
 	AnsweredAt *time.Time `json:"answered_at"`
+}
+
+type SnmpCredential struct {
+	ID           uuid.UUID  `json:"id"`
+	WorkspaceID  uuid.UUID  `json:"workspace_id"`
+	Name         string     `json:"name"`
+	Version      string     `json:"version"`
+	CommunityEnc []byte     `json:"community_enc"`
+	Username     string     `json:"username"`
+	AuthProto    string     `json:"auth_proto"`
+	AuthPassEnc  []byte     `json:"auth_pass_enc"`
+	PrivProto    string     `json:"priv_proto"`
+	PrivPassEnc  []byte     `json:"priv_pass_enc"`
+	Position     int32      `json:"position"`
+	LastUsedAt   *time.Time `json:"last_used_at"`
+	LastAnswered int32      `json:"last_answered"`
+	CreatedAt    time.Time  `json:"created_at"`
+	UpdatedAt    time.Time  `json:"updated_at"`
 }
 
 type SoftwareHost struct {

@@ -203,52 +203,124 @@ INSERT INTO asset_settings (workspace_id, last_discovery_at) VALUES (@workspace_
 ON CONFLICT (workspace_id) DO UPDATE SET last_discovery_at = now();
 
 -- name: AssetWorkspacesDueForDiscovery :many
--- Workspaces with servers or clusters whose discovery is on and due; a
--- workspace without settings uses the defaults (on, every 24 hours).
-SELECT w.id FROM workspaces w
+-- Workspaces with something to read whose discovery is on; which sources are
+-- due is worked out from sources/source_state. A workspace without settings
+-- uses the defaults (on, every 24 hours).
+SELECT w.id, coalesce(s.discover_hours, 24)::int AS discover_hours,
+    coalesce(s.sources, '{}')::jsonb AS sources, coalesce(s.source_state, '{}')::jsonb AS source_state, s.last_discovery_at
+FROM workspaces w
 LEFT JOIN asset_settings s ON s.workspace_id = w.id
 WHERE coalesce(s.auto_discover, true)
-  AND (s.last_discovery_at IS NULL OR s.last_discovery_at < now() - make_interval(hours => coalesce(s.discover_hours, 24)))
   AND (EXISTS (SELECT 1 FROM servers v WHERE v.workspace_id = w.id)
        OR EXISTS (SELECT 1 FROM pve_clusters c WHERE c.workspace_id = w.id)
        OR EXISTS (SELECT 1 FROM cloud_accounts c WHERE c.workspace_id = w.id)
-       OR EXISTS (SELECT 1 FROM dns_servers d WHERE d.workspace_id = w.id));
+       OR EXISTS (SELECT 1 FROM dns_servers d WHERE d.workspace_id = w.id)
+       OR EXISTS (SELECT 1 FROM network_controllers n WHERE n.workspace_id = w.id));
+
+-- name: SetAssetDiscoverySources :exec
+INSERT INTO asset_settings (workspace_id, sources) VALUES (@workspace_id, @sources)
+ON CONFLICT (workspace_id) DO UPDATE SET sources = EXCLUDED.sources, updated_at = now();
+
+-- name: MergeAssetSourceState :exec
+-- Writes the given sources' state over the stored ones; others stay.
+INSERT INTO asset_settings (workspace_id, source_state) VALUES (@workspace_id, @state)
+ON CONFLICT (workspace_id) DO UPDATE SET source_state = asset_settings.source_state || EXCLUDED.source_state;
+
+-- name: DiscoverySourceCounts :one
+-- What each source has to read.
+SELECT (SELECT count(*) FROM servers v WHERE v.workspace_id = @workspace_id::uuid)::int AS servers,
+    (SELECT count(*) FROM servers v WHERE v.workspace_id = @workspace_id::uuid AND v.status = 'online')::int AS online,
+    (SELECT count(*) FROM pve_clusters c WHERE c.workspace_id = @workspace_id::uuid)::int AS clusters,
+    (SELECT count(*) FROM cloud_accounts a WHERE a.workspace_id = @workspace_id::uuid)::int AS accounts,
+    (SELECT count(*) FROM dns_servers d WHERE d.workspace_id = @workspace_id::uuid)::int AS dns_servers,
+    (SELECT count(*) FROM network_scans n WHERE n.workspace_id = @workspace_id::uuid AND n.enabled)::int AS scans,
+    (SELECT count(*) FROM network_controllers n WHERE n.workspace_id = @workspace_id::uuid AND n.enabled)::int AS controllers;
 
 -- ---- Discovery ----
 
 -- name: ListAssetDiscoveries :many
-SELECT d.*, coalesce(s.name, '')::text AS server_name
-FROM asset_discoveries d LEFT JOIN servers s ON s.id = d.server_id
+SELECT d.*, coalesce(s.name, '')::text AS server_name, coalesce(r.name, '')::text AS rule_name
+FROM asset_discoveries d
+LEFT JOIN servers s ON s.id = d.server_id
+LEFT JOIN asset_discovery_rules r ON r.id = d.rule_id
 WHERE d.workspace_id = @workspace_id
 ORDER BY (d.state = 'new') DESC, d.gone, d.first_seen DESC, d.id;
 
--- name: UpsertAssetDiscovery :exec
-INSERT INTO asset_discoveries (workspace_id, key, kind, title, detail, source, server_id, data)
-VALUES (@workspace_id, @key, @kind, @title, @detail, @source, sqlc.narg('server_id'), @data)
+-- name: UpsertAssetDiscovery :one
+INSERT INTO asset_discoveries (workspace_id, key, kind, title, detail, source, server_id, data, also_keys, changes, changed_at)
+VALUES (@workspace_id, @key, @kind, @title, @detail, @source, sqlc.narg('server_id'), @data, @also_keys, @changes, sqlc.narg('changed_at'))
 ON CONFLICT (workspace_id, key) DO UPDATE SET
     kind = EXCLUDED.kind, title = EXCLUDED.title, detail = EXCLUDED.detail, source = EXCLUDED.source,
-    server_id = EXCLUDED.server_id, data = EXCLUDED.data, last_seen = now(), gone = false;
+    server_id = EXCLUDED.server_id, data = EXCLUDED.data, also_keys = EXCLUDED.also_keys,
+    changes = EXCLUDED.changes, changed_at = coalesce(EXCLUDED.changed_at, asset_discoveries.changed_at),
+    last_seen = now(), gone = false
+RETURNING id, state, asset_id;
 
--- name: MarkGoneAssetDiscoveries :exec
+-- name: DeleteAssetDiscoveries :exec
+-- Rows merged into another one.
+DELETE FROM asset_discoveries WHERE workspace_id = @workspace_id AND id = ANY (@ids::uuid[]);
+
+-- name: MarkGoneAssetDiscoveries :many
 -- What a source that answered no longer shows is gone; a source that failed
 -- this time keeps its findings as they were.
-UPDATE asset_discoveries SET gone = true
-WHERE workspace_id = @workspace_id AND source = ANY (@sources::text[]) AND last_seen < @since AND NOT gone;
+UPDATE asset_discoveries SET gone = true, changed_at = now(),
+    changes = jsonb_path_query_array(
+        jsonb_build_array(jsonb_build_object('at', now(), 'field', 'Seen', 'from', 'Yes', 'to', 'Not any more')) || changes,
+        '$[0 to 19]')
+WHERE workspace_id = @workspace_id AND source = ANY (@sources::text[]) AND last_seen < @since AND NOT gone
+RETURNING id, asset_id, title;
 
 -- name: ResolveAssetDiscoveries :exec
 -- Findings now managed by Morche (their key was added to a section) count
 -- as accepted.
-UPDATE asset_discoveries SET state = 'accepted', gone = true
-WHERE workspace_id = @workspace_id AND key = ANY (@keys::text[]) AND state = 'new';
+UPDATE asset_discoveries SET state = 'accepted', gone = true, handled_by = 'Morche', handled_at = now(), rule_id = NULL
+WHERE workspace_id = @workspace_id AND (key = ANY (@keys::text[]) OR also_keys && @keys::text[]) AND state = 'new';
 
 -- name: SetAssetDiscoveryState :exec
-UPDATE asset_discoveries SET state = @state WHERE workspace_id = @workspace_id AND id = ANY (@ids::uuid[]);
+UPDATE asset_discoveries SET state = @state, handled_by = @handled_by, handled_at = now(), rule_id = NULL
+WHERE workspace_id = @workspace_id AND id = ANY (@ids::uuid[]);
+
+-- name: RuleIgnoreAssetDiscoveries :exec
+UPDATE asset_discoveries SET state = 'ignored', handled_by = 'rule', handled_at = now(), rule_id = @rule_id
+WHERE workspace_id = @workspace_id AND id = ANY (@ids::uuid[]) AND state = 'new';
+
+-- name: SeenAssetDiscoveryChanges :exec
+UPDATE asset_discoveries SET changes_seen_at = now()
+WHERE workspace_id = @workspace_id AND id = ANY (@ids::uuid[]);
 
 -- name: GetAssetDiscovery :one
 SELECT * FROM asset_discoveries WHERE workspace_id = @workspace_id AND id = @id;
 
 -- name: SetAssetDiscoveryAsset :exec
-UPDATE asset_discoveries SET state = 'accepted', asset_id = @asset_id WHERE id = @id;
+UPDATE asset_discoveries SET state = 'accepted', asset_id = @asset_id, handled_by = @handled_by,
+    handled_at = now(), rule_id = sqlc.narg('rule_id')
+WHERE id = @id;
+
+-- ---- Discovery rules ----
+
+-- name: ListAssetDiscoveryRules :many
+SELECT r.*,
+    coalesce(nullif(ou.full_name, ''), ou.username, '')::text AS owner_user_name,
+    coalesce(og.name, '')::text AS owner_group_name
+FROM asset_discovery_rules r
+LEFT JOIN users ou ON ou.id = r.owner_user_id
+LEFT JOIN user_groups og ON og.id = r.owner_group_id
+WHERE r.workspace_id = @workspace_id ORDER BY r.position, r.created_at;
+
+-- name: DeleteAssetDiscoveryRulesExcept :exec
+DELETE FROM asset_discovery_rules WHERE workspace_id = @workspace_id AND NOT (id = ANY (@keep::uuid[]));
+
+-- name: UpsertAssetDiscoveryRule :execrows
+INSERT INTO asset_discovery_rules (id, workspace_id, position, name, enabled, action, kinds, sources, server_ids,
+    pattern, exposure, owner_user_id, owner_group_id, environment, device_types)
+VALUES (@id, @workspace_id, @position, @name, @enabled, @action, @kinds, @sources, @server_ids,
+    @pattern, @exposure, sqlc.narg('owner_user_id'), sqlc.narg('owner_group_id'), @environment, @device_types)
+ON CONFLICT (id) DO UPDATE SET
+    position = EXCLUDED.position, name = EXCLUDED.name, enabled = EXCLUDED.enabled, action = EXCLUDED.action,
+    kinds = EXCLUDED.kinds, sources = EXCLUDED.sources, server_ids = EXCLUDED.server_ids, pattern = EXCLUDED.pattern,
+    exposure = EXCLUDED.exposure, owner_user_id = EXCLUDED.owner_user_id, owner_group_id = EXCLUDED.owner_group_id,
+    environment = EXCLUDED.environment, device_types = EXCLUDED.device_types
+WHERE asset_discovery_rules.workspace_id = EXCLUDED.workspace_id;
 
 -- name: DiscoveryServers :many
 SELECT id, name, host, status, os_name FROM servers WHERE workspace_id = @workspace_id ORDER BY name;

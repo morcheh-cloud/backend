@@ -12,6 +12,9 @@ import (
 )
 
 type Querier interface {
+	// Findings that are Morche's own servers: done, but still present (the
+	// network map draws them).
+	AcceptManagedDiscoveries(ctx context.Context, arg AcceptManagedDiscoveriesParams) error
 	AcknowledgeMonitorIncident(ctx context.Context, arg AcknowledgeMonitorIncidentParams) (MonitorIncident, error)
 	ActivePitrRun(ctx context.Context, databaseID uuid.UUID) (int64, error)
 	ActivePitrRunRow(ctx context.Context, databaseID uuid.UUID) (DatabasePitrRun, error)
@@ -43,9 +46,10 @@ type Querier interface {
 	// The channels an asset's owners asked to hear about it on.
 	AssetChannelsForSource(ctx context.Context, arg AssetChannelsForSourceParams) ([]NotificationChannel, error)
 	AssetReminderChannels(ctx context.Context, arg AssetReminderChannelsParams) ([]NotificationChannel, error)
-	// Workspaces with servers or clusters whose discovery is on and due; a
-	// workspace without settings uses the defaults (on, every 24 hours).
-	AssetWorkspacesDueForDiscovery(ctx context.Context) ([]uuid.UUID, error)
+	// Workspaces with something to read whose discovery is on; which sources are
+	// due is worked out from sources/source_state. A workspace without settings
+	// uses the defaults (on, every 24 hours).
+	AssetWorkspacesDueForDiscovery(ctx context.Context) ([]AssetWorkspacesDueForDiscoveryRow, error)
 	// A backup and all it builds on, oldest first.
 	BackupChain(ctx context.Context, id uuid.UUID) ([]DatabaseBackup, error)
 	// What builds on a backup, directly or not, newest first.
@@ -156,6 +160,8 @@ type Querier interface {
 	CreateLogArchive(ctx context.Context, arg CreateLogArchiveParams) (LogArchive, error)
 	CreateMonitor(ctx context.Context, arg CreateMonitorParams) (Monitor, error)
 	CreateMorcheHost(ctx context.Context, arg CreateMorcheHostParams) (Server, error)
+	CreateNetworkController(ctx context.Context, arg CreateNetworkControllerParams) (uuid.UUID, error)
+	CreateNetworkScan(ctx context.Context, arg CreateNetworkScanParams) (uuid.UUID, error)
 	CreateNotificationChannel(ctx context.Context, arg CreateNotificationChannelParams) (NotificationChannel, error)
 	CreatePVECluster(ctx context.Context, arg CreatePVEClusterParams) (PveCluster, error)
 	CreatePackageRegistry(ctx context.Context, arg CreatePackageRegistryParams) (PackageRegistry, error)
@@ -164,6 +170,7 @@ type Querier interface {
 	CreateProxy(ctx context.Context, arg CreateProxyParams) (Proxy, error)
 	CreateProxyHost(ctx context.Context, arg CreateProxyHostParams) (ProxyHost, error)
 	CreateRestore(ctx context.Context, arg CreateRestoreParams) (DatabaseRestore, error)
+	CreateSNMPCredential(ctx context.Context, arg CreateSNMPCredentialParams) (uuid.UUID, error)
 	CreateSchedule(ctx context.Context, arg CreateScheduleParams) (Schedule, error)
 	CreateScheduleRun(ctx context.Context, arg CreateScheduleRunParams) (ScheduleRun, error)
 	CreateScript(ctx context.Context, arg CreateScriptParams) (Script, error)
@@ -210,6 +217,9 @@ type Querier interface {
 	DeleteAppCategory(ctx context.Context, arg DeleteAppCategoryParams) (int64, error)
 	DeleteAppLogo(ctx context.Context, arg DeleteAppLogoParams) error
 	DeleteAsset(ctx context.Context, id uuid.UUID) (int64, error)
+	// Rows merged into another one.
+	DeleteAssetDiscoveries(ctx context.Context, arg DeleteAssetDiscoveriesParams) error
+	DeleteAssetDiscoveryRulesExcept(ctx context.Context, arg DeleteAssetDiscoveryRulesExceptParams) error
 	DeleteAssetNote(ctx context.Context, arg DeleteAssetNoteParams) (int64, error)
 	DeleteAssetOwnerRules(ctx context.Context, workspaceID uuid.UUID) error
 	DeleteAssetRelation(ctx context.Context, arg DeleteAssetRelationParams) (int64, error)
@@ -244,6 +254,8 @@ type Querier interface {
 	DeleteLogArchive(ctx context.Context, id uuid.UUID) error
 	DeleteLogArchiveCopy(ctx context.Context, id int64) error
 	DeleteMonitor(ctx context.Context, id uuid.UUID) error
+	DeleteNetworkController(ctx context.Context, arg DeleteNetworkControllerParams) (int64, error)
+	DeleteNetworkScan(ctx context.Context, arg DeleteNetworkScanParams) (int64, error)
 	DeleteNotificationChannel(ctx context.Context, id uuid.UUID) error
 	DeleteOldScriptRuns(ctx context.Context) error
 	DeleteOldSignIns(ctx context.Context, days int32) error
@@ -258,6 +270,7 @@ type Querier interface {
 	DeleteProxy(ctx context.Context, id uuid.UUID) error
 	DeleteProxyHost(ctx context.Context, arg DeleteProxyHostParams) error
 	DeleteProxyHosts(ctx context.Context, proxyID uuid.UUID) error
+	DeleteSNMPCredential(ctx context.Context, arg DeleteSNMPCredentialParams) (int64, error)
 	DeleteSchedule(ctx context.Context, id uuid.UUID) (int64, error)
 	DeleteScheduleRun(ctx context.Context, id uuid.UUID) (int64, error)
 	DeleteScript(ctx context.Context, id uuid.UUID) error
@@ -288,6 +301,8 @@ type Querier interface {
 	// Every address a server of the workspace answers on, for matching.
 	DiscoveryServerHosts(ctx context.Context, workspaceID uuid.UUID) ([]DiscoveryServerHostsRow, error)
 	DiscoveryServers(ctx context.Context, workspaceID uuid.UUID) ([]DiscoveryServersRow, error)
+	// What each source has to read.
+	DiscoverySourceCounts(ctx context.Context, workspaceID uuid.UUID) (DiscoverySourceCountsRow, error)
 	// Online servers known to run Docker whose automatic clean-up (their own
 	// setting, else their workspace's) is due.
 	DockerAutoPruneServers(ctx context.Context) ([]uuid.UUID, error)
@@ -442,6 +457,8 @@ type Querier interface {
 	GetMonitorWorkspace(ctx context.Context, id uuid.UUID) (uuid.UUID, error)
 	// ---- The machine Morche runs on ----
 	GetMorcheHost(ctx context.Context) (Server, error)
+	GetNetworkController(ctx context.Context, arg GetNetworkControllerParams) (NetworkController, error)
+	GetNetworkScan(ctx context.Context, arg GetNetworkScanParams) (NetworkScan, error)
 	GetNotificationChannel(ctx context.Context, id uuid.UUID) (NotificationChannel, error)
 	GetNotificationChannelWorkspace(ctx context.Context, id uuid.UUID) (uuid.UUID, error)
 	GetPVECluster(ctx context.Context, id uuid.UUID) (PveCluster, error)
@@ -460,6 +477,7 @@ type Querier interface {
 	GetProxyHostProxy(ctx context.Context, id uuid.UUID) (uuid.UUID, error)
 	GetProxyServer(ctx context.Context, id uuid.UUID) (GetProxyServerRow, error)
 	GetRestore(ctx context.Context, id uuid.UUID) (DatabaseRestore, error)
+	GetSNMPCredential(ctx context.Context, arg GetSNMPCredentialParams) (SnmpCredential, error)
 	GetSchedule(ctx context.Context, id uuid.UUID) (Schedule, error)
 	GetScheduleRun(ctx context.Context, id uuid.UUID) (ScheduleRun, error)
 	GetScheduleRunWorkspace(ctx context.Context, id uuid.UUID) (uuid.UUID, error)
@@ -595,6 +613,8 @@ type Querier interface {
 	ListApps(ctx context.Context, arg ListAppsParams) ([]App, error)
 	// ---- Discovery ----
 	ListAssetDiscoveries(ctx context.Context, workspaceID uuid.UUID) ([]ListAssetDiscoveriesRow, error)
+	// ---- Discovery rules ----
+	ListAssetDiscoveryRules(ctx context.Context, workspaceID uuid.UUID) ([]ListAssetDiscoveryRulesRow, error)
 	ListAssetEvents(ctx context.Context, arg ListAssetEventsParams) ([]AssetEvent, error)
 	ListAssetGroups(ctx context.Context) ([]ListAssetGroupsRow, error)
 	// Pinned first, then the most recently changed.
@@ -697,6 +717,9 @@ type Querier interface {
 	ListMonitorLocationsFor(ctx context.Context, ids []uuid.UUID) ([]ListMonitorLocationsForRow, error)
 	// ---- Monitors ----
 	ListMonitors(ctx context.Context, arg ListMonitorsParams) ([]Monitor, error)
+	ListNetworkControllers(ctx context.Context, workspaceID uuid.UUID) ([]ListNetworkControllersRow, error)
+	// ---- Network discovery ----
+	ListNetworkScans(ctx context.Context, workspaceID uuid.UUID) ([]ListNetworkScansRow, error)
 	// ---- Notification channels ----
 	ListNotificationChannels(ctx context.Context, arg ListNotificationChannelsParams) ([]NotificationChannel, error)
 	ListNotificationLog(ctx context.Context, arg ListNotificationLogParams) ([]ListNotificationLogRow, error)
@@ -725,6 +748,7 @@ type Querier interface {
 	ListQueuedJobs(ctx context.Context) ([]Job, error)
 	ListReadyPitrs(ctx context.Context) ([]DatabasePitr, error)
 	ListRestores(ctx context.Context, arg ListRestoresParams) ([]DatabaseRestore, error)
+	ListSNMPCredentials(ctx context.Context, workspaceID uuid.UUID) ([]SnmpCredential, error)
 	// Names of the servers, storages, scripts, playbooks and databases schedules
 	// point at.
 	ListScheduleEndNames(ctx context.Context, ids []uuid.UUID) ([]ListScheduleEndNamesRow, error)
@@ -811,13 +835,15 @@ type Querier interface {
 	MarkDockerImageCurrent(ctx context.Context, arg MarkDockerImageCurrentParams) error
 	// What a source that answered no longer shows is gone; a source that failed
 	// this time keeps its findings as they were.
-	MarkGoneAssetDiscoveries(ctx context.Context, arg MarkGoneAssetDiscoveriesParams) error
+	MarkGoneAssetDiscoveries(ctx context.Context, arg MarkGoneAssetDiscoveriesParams) ([]MarkGoneAssetDiscoveriesRow, error)
 	// Linked assets whose source was removed from Morche (or moved to another
 	// workspace) are kept, for their history, and flagged.
 	MarkGoneAssets(ctx context.Context, workspaceID uuid.UUID) ([]uuid.UUID, error)
 	// A scan no longer finds an app Morche installed.
 	MarkMissingSoftware(ctx context.Context, arg MarkMissingSoftwareParams) error
 	MarkMorcheHostAdded(ctx context.Context) error
+	// Writes the given sources' state over the stored ones; others stay.
+	MergeAssetSourceState(ctx context.Context, arg MergeAssetSourceStateParams) error
 	// Checks grouped into buckets of @step seconds.
 	MonitorBuckets(ctx context.Context, arg MonitorBucketsParams) ([]MonitorBucketsRow, error)
 	MonitorChecksBetween(ctx context.Context, arg MonitorChecksBetweenParams) ([]MonitorChecksBetweenRow, error)
@@ -936,6 +962,7 @@ type Querier interface {
 	// Puts back a host from a history snapshot, with its old id.
 	RestoreProxyHost(ctx context.Context, arg RestoreProxyHostParams) error
 	ReviewAsset(ctx context.Context, arg ReviewAssetParams) error
+	RuleIgnoreAssetDiscoveries(ctx context.Context, arg RuleIgnoreAssetDiscoveriesParams) error
 	SaveAnsibleRunProgress(ctx context.Context, arg SaveAnsibleRunProgressParams) error
 	SaveAutomationRunSteps(ctx context.Context, arg SaveAutomationRunStepsParams) error
 	// Writes a row's whole state; called again as it ends or repeats.
@@ -960,6 +987,7 @@ type Querier interface {
 	SaveTerminalRecording(ctx context.Context, arg SaveTerminalRecordingParams) error
 	// A kind of logs' default policy, unless it already has one.
 	SeedLogArchivePolicy(ctx context.Context, arg SeedLogArchivePolicyParams) error
+	SeenAssetDiscoveryChanges(ctx context.Context, arg SeenAssetDiscoveryChangesParams) error
 	// Whether this policy already said a container's image has this version.
 	SeenDockerAutoUpdateAvailable(ctx context.Context, arg SeenDockerAutoUpdateAvailableParams) (bool, error)
 	ServerCheckSeries(ctx context.Context, arg ServerCheckSeriesParams) ([]ServerCheckSeriesRow, error)
@@ -986,6 +1014,7 @@ type Querier interface {
 	// A service of another workspace (or one already removed) is left alone.
 	SetAppPlace(ctx context.Context, arg SetAppPlaceParams) error
 	SetAssetDiscoveryAsset(ctx context.Context, arg SetAssetDiscoveryAssetParams) error
+	SetAssetDiscoverySources(ctx context.Context, arg SetAssetDiscoverySourcesParams) error
 	SetAssetDiscoveryState(ctx context.Context, arg SetAssetDiscoveryStateParams) error
 	SetAssetLicenseKey(ctx context.Context, arg SetAssetLicenseKeyParams) error
 	// Pinning isn't an edit: it keeps who changed it last and when.
@@ -1022,6 +1051,8 @@ type Querier interface {
 	// Resuming starts over: pending until the next check says otherwise.
 	SetMonitorPaused(ctx context.Context, arg SetMonitorPausedParams) (Monitor, error)
 	SetMonitorTunnel(ctx context.Context, arg SetMonitorTunnelParams) error
+	SetNetworkControllerResult(ctx context.Context, arg SetNetworkControllerResultParams) error
+	SetNetworkScanResult(ctx context.Context, arg SetNetworkScanResultParams) error
 	SetPVEClusterFavorite(ctx context.Context, arg SetPVEClusterFavoriteParams) (PveCluster, error)
 	SetPVEClusterTunnel(ctx context.Context, arg SetPVEClusterTunnelParams) error
 	// A machine links to one server; run DeletePVELinkForServer first so a
@@ -1041,6 +1072,7 @@ type Querier interface {
 	SetRegistrationOpen(ctx context.Context, registrationOpen bool) (AppSetting, error)
 	SetRestoreJob(ctx context.Context, arg SetRestoreJobParams) error
 	SetRestoreSafety(ctx context.Context, arg SetRestoreSafetyParams) error
+	SetSNMPCredentialUse(ctx context.Context, arg SetSNMPCredentialUseParams) error
 	// Pausing and resuming don't change whose access it runs with.
 	SetScheduleEnabled(ctx context.Context, arg SetScheduleEnabledParams) (Schedule, error)
 	SetScheduleNext(ctx context.Context, arg SetScheduleNextParams) error
@@ -1150,12 +1182,15 @@ type Querier interface {
 	UpdateGroup(ctx context.Context, arg UpdateGroupParams) (UserGroup, error)
 	// A changed monitor is checked again at once.
 	UpdateMonitor(ctx context.Context, arg UpdateMonitorParams) (Monitor, error)
+	UpdateNetworkController(ctx context.Context, arg UpdateNetworkControllerParams) (int64, error)
+	UpdateNetworkScan(ctx context.Context, arg UpdateNetworkScanParams) (int64, error)
 	UpdateNotificationChannel(ctx context.Context, arg UpdateNotificationChannelParams) (NotificationChannel, error)
 	// Full replace of the editable fields; the handler resolves the secret first.
 	UpdatePVECluster(ctx context.Context, arg UpdatePVEClusterParams) (PveCluster, error)
 	UpdatePackageRegistry(ctx context.Context, arg UpdatePackageRegistryParams) (PackageRegistry, error)
 	UpdatePlaybook(ctx context.Context, arg UpdatePlaybookParams) (AnsiblePlaybook, error)
 	UpdateProxyHost(ctx context.Context, arg UpdateProxyHostParams) (ProxyHost, error)
+	UpdateSNMPCredential(ctx context.Context, arg UpdateSNMPCredentialParams) (int64, error)
 	UpdateSchedule(ctx context.Context, arg UpdateScheduleParams) (Schedule, error)
 	UpdateScript(ctx context.Context, arg UpdateScriptParams) (Script, error)
 	// Full replace of the editable fields. The handler resolves secrets first:
@@ -1171,7 +1206,8 @@ type Querier interface {
 	UpdateWebhook(ctx context.Context, arg UpdateWebhookParams) (Webhook, error)
 	UpdateWorkspace(ctx context.Context, arg UpdateWorkspaceParams) (Workspace, error)
 	UpsertAlertState(ctx context.Context, arg UpsertAlertStateParams) error
-	UpsertAssetDiscovery(ctx context.Context, arg UpsertAssetDiscoveryParams) error
+	UpsertAssetDiscovery(ctx context.Context, arg UpsertAssetDiscoveryParams) (UpsertAssetDiscoveryRow, error)
+	UpsertAssetDiscoveryRule(ctx context.Context, arg UpsertAssetDiscoveryRuleParams) (int64, error)
 	UpsertAssetSettings(ctx context.Context, arg UpsertAssetSettingsParams) (AssetSetting, error)
 	UpsertDockerGitSource(ctx context.Context, arg UpsertDockerGitSourceParams) (DockerGitSource, error)
 	UpsertDockerImageScan(ctx context.Context, arg UpsertDockerImageScanParams) error

@@ -133,31 +133,48 @@ func (q *Queries) AssetReminderChannels(ctx context.Context, arg AssetReminderCh
 }
 
 const assetWorkspacesDueForDiscovery = `-- name: AssetWorkspacesDueForDiscovery :many
-SELECT w.id FROM workspaces w
+SELECT w.id, coalesce(s.discover_hours, 24)::int AS discover_hours,
+    coalesce(s.sources, '{}')::jsonb AS sources, coalesce(s.source_state, '{}')::jsonb AS source_state, s.last_discovery_at
+FROM workspaces w
 LEFT JOIN asset_settings s ON s.workspace_id = w.id
 WHERE coalesce(s.auto_discover, true)
-  AND (s.last_discovery_at IS NULL OR s.last_discovery_at < now() - make_interval(hours => coalesce(s.discover_hours, 24)))
   AND (EXISTS (SELECT 1 FROM servers v WHERE v.workspace_id = w.id)
        OR EXISTS (SELECT 1 FROM pve_clusters c WHERE c.workspace_id = w.id)
        OR EXISTS (SELECT 1 FROM cloud_accounts c WHERE c.workspace_id = w.id)
-       OR EXISTS (SELECT 1 FROM dns_servers d WHERE d.workspace_id = w.id))
+       OR EXISTS (SELECT 1 FROM dns_servers d WHERE d.workspace_id = w.id)
+       OR EXISTS (SELECT 1 FROM network_controllers n WHERE n.workspace_id = w.id))
 `
 
-// Workspaces with servers or clusters whose discovery is on and due; a
-// workspace without settings uses the defaults (on, every 24 hours).
-func (q *Queries) AssetWorkspacesDueForDiscovery(ctx context.Context) ([]uuid.UUID, error) {
+type AssetWorkspacesDueForDiscoveryRow struct {
+	ID              uuid.UUID  `json:"id"`
+	DiscoverHours   int32      `json:"discover_hours"`
+	Sources         []byte     `json:"sources"`
+	SourceState     []byte     `json:"source_state"`
+	LastDiscoveryAt *time.Time `json:"last_discovery_at"`
+}
+
+// Workspaces with something to read whose discovery is on; which sources are
+// due is worked out from sources/source_state. A workspace without settings
+// uses the defaults (on, every 24 hours).
+func (q *Queries) AssetWorkspacesDueForDiscovery(ctx context.Context) ([]AssetWorkspacesDueForDiscoveryRow, error) {
 	rows, err := q.db.Query(ctx, assetWorkspacesDueForDiscovery)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	items := []uuid.UUID{}
+	items := []AssetWorkspacesDueForDiscoveryRow{}
 	for rows.Next() {
-		var id uuid.UUID
-		if err := rows.Scan(&id); err != nil {
+		var i AssetWorkspacesDueForDiscoveryRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.DiscoverHours,
+			&i.Sources,
+			&i.SourceState,
+			&i.LastDiscoveryAt,
+		); err != nil {
 			return nil, err
 		}
-		items = append(items, id)
+		items = append(items, i)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
@@ -362,6 +379,35 @@ func (q *Queries) DeleteAsset(ctx context.Context, id uuid.UUID) (int64, error) 
 		return 0, err
 	}
 	return result.RowsAffected(), nil
+}
+
+const deleteAssetDiscoveries = `-- name: DeleteAssetDiscoveries :exec
+DELETE FROM asset_discoveries WHERE workspace_id = $1 AND id = ANY ($2::uuid[])
+`
+
+type DeleteAssetDiscoveriesParams struct {
+	WorkspaceID uuid.UUID   `json:"workspace_id"`
+	Ids         []uuid.UUID `json:"ids"`
+}
+
+// Rows merged into another one.
+func (q *Queries) DeleteAssetDiscoveries(ctx context.Context, arg DeleteAssetDiscoveriesParams) error {
+	_, err := q.db.Exec(ctx, deleteAssetDiscoveries, arg.WorkspaceID, arg.Ids)
+	return err
+}
+
+const deleteAssetDiscoveryRulesExcept = `-- name: DeleteAssetDiscoveryRulesExcept :exec
+DELETE FROM asset_discovery_rules WHERE workspace_id = $1 AND NOT (id = ANY ($2::uuid[]))
+`
+
+type DeleteAssetDiscoveryRulesExceptParams struct {
+	WorkspaceID uuid.UUID   `json:"workspace_id"`
+	Keep        []uuid.UUID `json:"keep"`
+}
+
+func (q *Queries) DeleteAssetDiscoveryRulesExcept(ctx context.Context, arg DeleteAssetDiscoveryRulesExceptParams) error {
+	_, err := q.db.Exec(ctx, deleteAssetDiscoveryRulesExcept, arg.WorkspaceID, arg.Keep)
+	return err
 }
 
 const deleteAssetOwnerRules = `-- name: DeleteAssetOwnerRules :exec
@@ -672,6 +718,42 @@ func (q *Queries) DiscoveryServers(ctx context.Context, workspaceID uuid.UUID) (
 	return items, nil
 }
 
+const discoverySourceCounts = `-- name: DiscoverySourceCounts :one
+SELECT (SELECT count(*) FROM servers v WHERE v.workspace_id = $1::uuid)::int AS servers,
+    (SELECT count(*) FROM servers v WHERE v.workspace_id = $1::uuid AND v.status = 'online')::int AS online,
+    (SELECT count(*) FROM pve_clusters c WHERE c.workspace_id = $1::uuid)::int AS clusters,
+    (SELECT count(*) FROM cloud_accounts a WHERE a.workspace_id = $1::uuid)::int AS accounts,
+    (SELECT count(*) FROM dns_servers d WHERE d.workspace_id = $1::uuid)::int AS dns_servers,
+    (SELECT count(*) FROM network_scans n WHERE n.workspace_id = $1::uuid AND n.enabled)::int AS scans,
+    (SELECT count(*) FROM network_controllers n WHERE n.workspace_id = $1::uuid AND n.enabled)::int AS controllers
+`
+
+type DiscoverySourceCountsRow struct {
+	Servers     int32 `json:"servers"`
+	Online      int32 `json:"online"`
+	Clusters    int32 `json:"clusters"`
+	Accounts    int32 `json:"accounts"`
+	DnsServers  int32 `json:"dns_servers"`
+	Scans       int32 `json:"scans"`
+	Controllers int32 `json:"controllers"`
+}
+
+// What each source has to read.
+func (q *Queries) DiscoverySourceCounts(ctx context.Context, workspaceID uuid.UUID) (DiscoverySourceCountsRow, error) {
+	row := q.db.QueryRow(ctx, discoverySourceCounts, workspaceID)
+	var i DiscoverySourceCountsRow
+	err := row.Scan(
+		&i.Servers,
+		&i.Online,
+		&i.Clusters,
+		&i.Accounts,
+		&i.DnsServers,
+		&i.Scans,
+		&i.Controllers,
+	)
+	return i, err
+}
+
 const getAsset = `-- name: GetAsset :one
 SELECT a.id, a.workspace_id, a.kind, a.category, a.name, a.description, a.source_kind, a.source_ref, a.source_gone, a.facts, a.last_seen_at, a.owner_user_id, a.owner_group_id, a.deputy_user_id, a.assigned_user_id, a.environment, a.criticality, a.classification, a.lifecycle, a.tags, a.vendor, a.model, a.serial_number, a.asset_tag, a.location, a.cost_cents, a.currency, a.billing, a.cost_center, a.purchased_on, a.warranty_until, a.expires_on, a.auto_renew, a.seats, a.seats_used, a.license_key_enc, a.links, a.fields, a.notes, a.channel_ids, a.review_days, a.reviewed_at, a.reviewed_by_name, a.reminded, a.created_by_name, a.updated_by_name, a.created_at, a.updated_at,
     coalesce(nullif(ou.full_name, ''), ou.username, '')::text AS owner_user_name,
@@ -761,7 +843,7 @@ func (q *Queries) GetAsset(ctx context.Context, id uuid.UUID) (GetAssetRow, erro
 }
 
 const getAssetDiscovery = `-- name: GetAssetDiscovery :one
-SELECT id, workspace_id, key, kind, title, detail, source, server_id, data, state, asset_id, gone, first_seen, last_seen FROM asset_discoveries WHERE workspace_id = $1 AND id = $2
+SELECT id, workspace_id, key, kind, title, detail, source, server_id, data, state, asset_id, gone, first_seen, last_seen, also_keys, changes, changed_at, changes_seen_at, rule_id, handled_by, handled_at FROM asset_discoveries WHERE workspace_id = $1 AND id = $2
 `
 
 type GetAssetDiscoveryParams struct {
@@ -787,6 +869,13 @@ func (q *Queries) GetAssetDiscovery(ctx context.Context, arg GetAssetDiscoveryPa
 		&i.Gone,
 		&i.FirstSeen,
 		&i.LastSeen,
+		&i.AlsoKeys,
+		&i.Changes,
+		&i.ChangedAt,
+		&i.ChangesSeenAt,
+		&i.RuleID,
+		&i.HandledBy,
+		&i.HandledAt,
 	)
 	return i, err
 }
@@ -829,7 +918,7 @@ func (q *Queries) GetAssetRelation(ctx context.Context, arg GetAssetRelationPara
 
 const getAssetSettings = `-- name: GetAssetSettings :one
 
-SELECT workspace_id, auto_discover, discover_hours, remind_days, channel_ids, notify_owners, last_discovery_at, updated_at FROM asset_settings WHERE workspace_id = $1
+SELECT workspace_id, auto_discover, discover_hours, remind_days, channel_ids, notify_owners, last_discovery_at, updated_at, sources, source_state FROM asset_settings WHERE workspace_id = $1
 `
 
 // ---- Settings ----
@@ -845,6 +934,8 @@ func (q *Queries) GetAssetSettings(ctx context.Context, workspaceID uuid.UUID) (
 		&i.NotifyOwners,
 		&i.LastDiscoveryAt,
 		&i.UpdatedAt,
+		&i.Sources,
+		&i.SourceState,
 	)
 	return i, err
 }
@@ -886,28 +977,38 @@ func (q *Queries) GroupMemberIDs(ctx context.Context, groupID uuid.UUID) ([]uuid
 
 const listAssetDiscoveries = `-- name: ListAssetDiscoveries :many
 
-SELECT d.id, d.workspace_id, d.key, d.kind, d.title, d.detail, d.source, d.server_id, d.data, d.state, d.asset_id, d.gone, d.first_seen, d.last_seen, coalesce(s.name, '')::text AS server_name
-FROM asset_discoveries d LEFT JOIN servers s ON s.id = d.server_id
+SELECT d.id, d.workspace_id, d.key, d.kind, d.title, d.detail, d.source, d.server_id, d.data, d.state, d.asset_id, d.gone, d.first_seen, d.last_seen, d.also_keys, d.changes, d.changed_at, d.changes_seen_at, d.rule_id, d.handled_by, d.handled_at, coalesce(s.name, '')::text AS server_name, coalesce(r.name, '')::text AS rule_name
+FROM asset_discoveries d
+LEFT JOIN servers s ON s.id = d.server_id
+LEFT JOIN asset_discovery_rules r ON r.id = d.rule_id
 WHERE d.workspace_id = $1
 ORDER BY (d.state = 'new') DESC, d.gone, d.first_seen DESC, d.id
 `
 
 type ListAssetDiscoveriesRow struct {
-	ID          uuid.UUID  `json:"id"`
-	WorkspaceID uuid.UUID  `json:"workspace_id"`
-	Key         string     `json:"key"`
-	Kind        string     `json:"kind"`
-	Title       string     `json:"title"`
-	Detail      string     `json:"detail"`
-	Source      string     `json:"source"`
-	ServerID    *uuid.UUID `json:"server_id"`
-	Data        []byte     `json:"data"`
-	State       string     `json:"state"`
-	AssetID     *uuid.UUID `json:"asset_id"`
-	Gone        bool       `json:"gone"`
-	FirstSeen   time.Time  `json:"first_seen"`
-	LastSeen    time.Time  `json:"last_seen"`
-	ServerName  string     `json:"server_name"`
+	ID            uuid.UUID  `json:"id"`
+	WorkspaceID   uuid.UUID  `json:"workspace_id"`
+	Key           string     `json:"key"`
+	Kind          string     `json:"kind"`
+	Title         string     `json:"title"`
+	Detail        string     `json:"detail"`
+	Source        string     `json:"source"`
+	ServerID      *uuid.UUID `json:"server_id"`
+	Data          []byte     `json:"data"`
+	State         string     `json:"state"`
+	AssetID       *uuid.UUID `json:"asset_id"`
+	Gone          bool       `json:"gone"`
+	FirstSeen     time.Time  `json:"first_seen"`
+	LastSeen      time.Time  `json:"last_seen"`
+	AlsoKeys      []string   `json:"also_keys"`
+	Changes       []byte     `json:"changes"`
+	ChangedAt     *time.Time `json:"changed_at"`
+	ChangesSeenAt *time.Time `json:"changes_seen_at"`
+	RuleID        *uuid.UUID `json:"rule_id"`
+	HandledBy     string     `json:"handled_by"`
+	HandledAt     *time.Time `json:"handled_at"`
+	ServerName    string     `json:"server_name"`
+	RuleName      string     `json:"rule_name"`
 }
 
 // ---- Discovery ----
@@ -935,7 +1036,87 @@ func (q *Queries) ListAssetDiscoveries(ctx context.Context, workspaceID uuid.UUI
 			&i.Gone,
 			&i.FirstSeen,
 			&i.LastSeen,
+			&i.AlsoKeys,
+			&i.Changes,
+			&i.ChangedAt,
+			&i.ChangesSeenAt,
+			&i.RuleID,
+			&i.HandledBy,
+			&i.HandledAt,
 			&i.ServerName,
+			&i.RuleName,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listAssetDiscoveryRules = `-- name: ListAssetDiscoveryRules :many
+
+SELECT r.id, r.workspace_id, r.position, r.name, r.enabled, r.action, r.kinds, r.sources, r.server_ids, r.pattern, r.exposure, r.owner_user_id, r.owner_group_id, r.environment, r.created_at, r.device_types,
+    coalesce(nullif(ou.full_name, ''), ou.username, '')::text AS owner_user_name,
+    coalesce(og.name, '')::text AS owner_group_name
+FROM asset_discovery_rules r
+LEFT JOIN users ou ON ou.id = r.owner_user_id
+LEFT JOIN user_groups og ON og.id = r.owner_group_id
+WHERE r.workspace_id = $1 ORDER BY r.position, r.created_at
+`
+
+type ListAssetDiscoveryRulesRow struct {
+	ID             uuid.UUID   `json:"id"`
+	WorkspaceID    uuid.UUID   `json:"workspace_id"`
+	Position       int32       `json:"position"`
+	Name           string      `json:"name"`
+	Enabled        bool        `json:"enabled"`
+	Action         string      `json:"action"`
+	Kinds          []string    `json:"kinds"`
+	Sources        []string    `json:"sources"`
+	ServerIds      []uuid.UUID `json:"server_ids"`
+	Pattern        string      `json:"pattern"`
+	Exposure       string      `json:"exposure"`
+	OwnerUserID    *uuid.UUID  `json:"owner_user_id"`
+	OwnerGroupID   *uuid.UUID  `json:"owner_group_id"`
+	Environment    string      `json:"environment"`
+	CreatedAt      time.Time   `json:"created_at"`
+	DeviceTypes    []string    `json:"device_types"`
+	OwnerUserName  string      `json:"owner_user_name"`
+	OwnerGroupName string      `json:"owner_group_name"`
+}
+
+// ---- Discovery rules ----
+func (q *Queries) ListAssetDiscoveryRules(ctx context.Context, workspaceID uuid.UUID) ([]ListAssetDiscoveryRulesRow, error) {
+	rows, err := q.db.Query(ctx, listAssetDiscoveryRules, workspaceID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListAssetDiscoveryRulesRow{}
+	for rows.Next() {
+		var i ListAssetDiscoveryRulesRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.WorkspaceID,
+			&i.Position,
+			&i.Name,
+			&i.Enabled,
+			&i.Action,
+			&i.Kinds,
+			&i.Sources,
+			&i.ServerIds,
+			&i.Pattern,
+			&i.Exposure,
+			&i.OwnerUserID,
+			&i.OwnerGroupID,
+			&i.Environment,
+			&i.CreatedAt,
+			&i.DeviceTypes,
+			&i.OwnerUserName,
+			&i.OwnerGroupName,
 		); err != nil {
 			return nil, err
 		}
@@ -1328,9 +1509,13 @@ func (q *Queries) ListWorkspaceAssetRelations(ctx context.Context, workspaceID u
 	return items, nil
 }
 
-const markGoneAssetDiscoveries = `-- name: MarkGoneAssetDiscoveries :exec
-UPDATE asset_discoveries SET gone = true
+const markGoneAssetDiscoveries = `-- name: MarkGoneAssetDiscoveries :many
+UPDATE asset_discoveries SET gone = true, changed_at = now(),
+    changes = jsonb_path_query_array(
+        jsonb_build_array(jsonb_build_object('at', now(), 'field', 'Seen', 'from', 'Yes', 'to', 'Not any more')) || changes,
+        '$[0 to 19]')
 WHERE workspace_id = $1 AND source = ANY ($2::text[]) AND last_seen < $3 AND NOT gone
+RETURNING id, asset_id, title
 `
 
 type MarkGoneAssetDiscoveriesParams struct {
@@ -1339,11 +1524,32 @@ type MarkGoneAssetDiscoveriesParams struct {
 	Since       time.Time `json:"since"`
 }
 
+type MarkGoneAssetDiscoveriesRow struct {
+	ID      uuid.UUID  `json:"id"`
+	AssetID *uuid.UUID `json:"asset_id"`
+	Title   string     `json:"title"`
+}
+
 // What a source that answered no longer shows is gone; a source that failed
 // this time keeps its findings as they were.
-func (q *Queries) MarkGoneAssetDiscoveries(ctx context.Context, arg MarkGoneAssetDiscoveriesParams) error {
-	_, err := q.db.Exec(ctx, markGoneAssetDiscoveries, arg.WorkspaceID, arg.Sources, arg.Since)
-	return err
+func (q *Queries) MarkGoneAssetDiscoveries(ctx context.Context, arg MarkGoneAssetDiscoveriesParams) ([]MarkGoneAssetDiscoveriesRow, error) {
+	rows, err := q.db.Query(ctx, markGoneAssetDiscoveries, arg.WorkspaceID, arg.Sources, arg.Since)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []MarkGoneAssetDiscoveriesRow{}
+	for rows.Next() {
+		var i MarkGoneAssetDiscoveriesRow
+		if err := rows.Scan(&i.ID, &i.AssetID, &i.Title); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const markGoneAssets = `-- name: MarkGoneAssets :many
@@ -1376,6 +1582,22 @@ func (q *Queries) MarkGoneAssets(ctx context.Context, workspaceID uuid.UUID) ([]
 	return items, nil
 }
 
+const mergeAssetSourceState = `-- name: MergeAssetSourceState :exec
+INSERT INTO asset_settings (workspace_id, source_state) VALUES ($1, $2)
+ON CONFLICT (workspace_id) DO UPDATE SET source_state = asset_settings.source_state || EXCLUDED.source_state
+`
+
+type MergeAssetSourceStateParams struct {
+	WorkspaceID uuid.UUID `json:"workspace_id"`
+	State       []byte    `json:"state"`
+}
+
+// Writes the given sources' state over the stored ones; others stay.
+func (q *Queries) MergeAssetSourceState(ctx context.Context, arg MergeAssetSourceStateParams) error {
+	_, err := q.db.Exec(ctx, mergeAssetSourceState, arg.WorkspaceID, arg.State)
+	return err
+}
+
 const pruneAssetRelations = `-- name: PruneAssetRelations :exec
 DELETE FROM asset_relations r
 WHERE r.workspace_id = $1 AND r.origin = 'discovered'
@@ -1392,8 +1614,8 @@ func (q *Queries) PruneAssetRelations(ctx context.Context, workspaceID uuid.UUID
 }
 
 const resolveAssetDiscoveries = `-- name: ResolveAssetDiscoveries :exec
-UPDATE asset_discoveries SET state = 'accepted', gone = true
-WHERE workspace_id = $1 AND key = ANY ($2::text[]) AND state = 'new'
+UPDATE asset_discoveries SET state = 'accepted', gone = true, handled_by = 'Morche', handled_at = now(), rule_id = NULL
+WHERE workspace_id = $1 AND (key = ANY ($2::text[]) OR also_keys && $2::text[]) AND state = 'new'
 `
 
 type ResolveAssetDiscoveriesParams struct {
@@ -1422,32 +1644,94 @@ func (q *Queries) ReviewAsset(ctx context.Context, arg ReviewAssetParams) error 
 	return err
 }
 
+const ruleIgnoreAssetDiscoveries = `-- name: RuleIgnoreAssetDiscoveries :exec
+UPDATE asset_discoveries SET state = 'ignored', handled_by = 'rule', handled_at = now(), rule_id = $1
+WHERE workspace_id = $2 AND id = ANY ($3::uuid[]) AND state = 'new'
+`
+
+type RuleIgnoreAssetDiscoveriesParams struct {
+	RuleID      *uuid.UUID  `json:"rule_id"`
+	WorkspaceID uuid.UUID   `json:"workspace_id"`
+	Ids         []uuid.UUID `json:"ids"`
+}
+
+func (q *Queries) RuleIgnoreAssetDiscoveries(ctx context.Context, arg RuleIgnoreAssetDiscoveriesParams) error {
+	_, err := q.db.Exec(ctx, ruleIgnoreAssetDiscoveries, arg.RuleID, arg.WorkspaceID, arg.Ids)
+	return err
+}
+
+const seenAssetDiscoveryChanges = `-- name: SeenAssetDiscoveryChanges :exec
+UPDATE asset_discoveries SET changes_seen_at = now()
+WHERE workspace_id = $1 AND id = ANY ($2::uuid[])
+`
+
+type SeenAssetDiscoveryChangesParams struct {
+	WorkspaceID uuid.UUID   `json:"workspace_id"`
+	Ids         []uuid.UUID `json:"ids"`
+}
+
+func (q *Queries) SeenAssetDiscoveryChanges(ctx context.Context, arg SeenAssetDiscoveryChangesParams) error {
+	_, err := q.db.Exec(ctx, seenAssetDiscoveryChanges, arg.WorkspaceID, arg.Ids)
+	return err
+}
+
 const setAssetDiscoveryAsset = `-- name: SetAssetDiscoveryAsset :exec
-UPDATE asset_discoveries SET state = 'accepted', asset_id = $1 WHERE id = $2
+UPDATE asset_discoveries SET state = 'accepted', asset_id = $1, handled_by = $2,
+    handled_at = now(), rule_id = $3
+WHERE id = $4
 `
 
 type SetAssetDiscoveryAssetParams struct {
-	AssetID *uuid.UUID `json:"asset_id"`
-	ID      uuid.UUID  `json:"id"`
+	AssetID   *uuid.UUID `json:"asset_id"`
+	HandledBy string     `json:"handled_by"`
+	RuleID    *uuid.UUID `json:"rule_id"`
+	ID        uuid.UUID  `json:"id"`
 }
 
 func (q *Queries) SetAssetDiscoveryAsset(ctx context.Context, arg SetAssetDiscoveryAssetParams) error {
-	_, err := q.db.Exec(ctx, setAssetDiscoveryAsset, arg.AssetID, arg.ID)
+	_, err := q.db.Exec(ctx, setAssetDiscoveryAsset,
+		arg.AssetID,
+		arg.HandledBy,
+		arg.RuleID,
+		arg.ID,
+	)
+	return err
+}
+
+const setAssetDiscoverySources = `-- name: SetAssetDiscoverySources :exec
+INSERT INTO asset_settings (workspace_id, sources) VALUES ($1, $2)
+ON CONFLICT (workspace_id) DO UPDATE SET sources = EXCLUDED.sources, updated_at = now()
+`
+
+type SetAssetDiscoverySourcesParams struct {
+	WorkspaceID uuid.UUID `json:"workspace_id"`
+	Sources     []byte    `json:"sources"`
+}
+
+func (q *Queries) SetAssetDiscoverySources(ctx context.Context, arg SetAssetDiscoverySourcesParams) error {
+	_, err := q.db.Exec(ctx, setAssetDiscoverySources, arg.WorkspaceID, arg.Sources)
 	return err
 }
 
 const setAssetDiscoveryState = `-- name: SetAssetDiscoveryState :exec
-UPDATE asset_discoveries SET state = $1 WHERE workspace_id = $2 AND id = ANY ($3::uuid[])
+UPDATE asset_discoveries SET state = $1, handled_by = $2, handled_at = now(), rule_id = NULL
+WHERE workspace_id = $3 AND id = ANY ($4::uuid[])
 `
 
 type SetAssetDiscoveryStateParams struct {
 	State       string      `json:"state"`
+	HandledBy   string      `json:"handled_by"`
 	WorkspaceID uuid.UUID   `json:"workspace_id"`
 	Ids         []uuid.UUID `json:"ids"`
 }
 
 func (q *Queries) SetAssetDiscoveryState(ctx context.Context, arg SetAssetDiscoveryStateParams) error {
-	_, err := q.db.Exec(ctx, setAssetDiscoveryState, arg.State, arg.WorkspaceID, arg.Ids)
+	_, err := q.db.Exec(ctx, setAssetDiscoveryState,
+		arg.State,
+		arg.HandledBy,
+		arg.WorkspaceID,
+		arg.Ids,
+	)
 	return err
 }
 
@@ -1640,12 +1924,15 @@ func (q *Queries) UpdateAsset(ctx context.Context, arg UpdateAssetParams) error 
 	return err
 }
 
-const upsertAssetDiscovery = `-- name: UpsertAssetDiscovery :exec
-INSERT INTO asset_discoveries (workspace_id, key, kind, title, detail, source, server_id, data)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+const upsertAssetDiscovery = `-- name: UpsertAssetDiscovery :one
+INSERT INTO asset_discoveries (workspace_id, key, kind, title, detail, source, server_id, data, also_keys, changes, changed_at)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
 ON CONFLICT (workspace_id, key) DO UPDATE SET
     kind = EXCLUDED.kind, title = EXCLUDED.title, detail = EXCLUDED.detail, source = EXCLUDED.source,
-    server_id = EXCLUDED.server_id, data = EXCLUDED.data, last_seen = now(), gone = false
+    server_id = EXCLUDED.server_id, data = EXCLUDED.data, also_keys = EXCLUDED.also_keys,
+    changes = EXCLUDED.changes, changed_at = coalesce(EXCLUDED.changed_at, asset_discoveries.changed_at),
+    last_seen = now(), gone = false
+RETURNING id, state, asset_id
 `
 
 type UpsertAssetDiscoveryParams struct {
@@ -1657,10 +1944,19 @@ type UpsertAssetDiscoveryParams struct {
 	Source      string     `json:"source"`
 	ServerID    *uuid.UUID `json:"server_id"`
 	Data        []byte     `json:"data"`
+	AlsoKeys    []string   `json:"also_keys"`
+	Changes     []byte     `json:"changes"`
+	ChangedAt   *time.Time `json:"changed_at"`
 }
 
-func (q *Queries) UpsertAssetDiscovery(ctx context.Context, arg UpsertAssetDiscoveryParams) error {
-	_, err := q.db.Exec(ctx, upsertAssetDiscovery,
+type UpsertAssetDiscoveryRow struct {
+	ID      uuid.UUID  `json:"id"`
+	State   string     `json:"state"`
+	AssetID *uuid.UUID `json:"asset_id"`
+}
+
+func (q *Queries) UpsertAssetDiscovery(ctx context.Context, arg UpsertAssetDiscoveryParams) (UpsertAssetDiscoveryRow, error) {
+	row := q.db.QueryRow(ctx, upsertAssetDiscovery,
 		arg.WorkspaceID,
 		arg.Key,
 		arg.Kind,
@@ -1669,8 +1965,68 @@ func (q *Queries) UpsertAssetDiscovery(ctx context.Context, arg UpsertAssetDisco
 		arg.Source,
 		arg.ServerID,
 		arg.Data,
+		arg.AlsoKeys,
+		arg.Changes,
+		arg.ChangedAt,
 	)
-	return err
+	var i UpsertAssetDiscoveryRow
+	err := row.Scan(&i.ID, &i.State, &i.AssetID)
+	return i, err
+}
+
+const upsertAssetDiscoveryRule = `-- name: UpsertAssetDiscoveryRule :execrows
+INSERT INTO asset_discovery_rules (id, workspace_id, position, name, enabled, action, kinds, sources, server_ids,
+    pattern, exposure, owner_user_id, owner_group_id, environment, device_types)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9,
+    $10, $11, $12, $13, $14, $15)
+ON CONFLICT (id) DO UPDATE SET
+    position = EXCLUDED.position, name = EXCLUDED.name, enabled = EXCLUDED.enabled, action = EXCLUDED.action,
+    kinds = EXCLUDED.kinds, sources = EXCLUDED.sources, server_ids = EXCLUDED.server_ids, pattern = EXCLUDED.pattern,
+    exposure = EXCLUDED.exposure, owner_user_id = EXCLUDED.owner_user_id, owner_group_id = EXCLUDED.owner_group_id,
+    environment = EXCLUDED.environment, device_types = EXCLUDED.device_types
+WHERE asset_discovery_rules.workspace_id = EXCLUDED.workspace_id
+`
+
+type UpsertAssetDiscoveryRuleParams struct {
+	ID           uuid.UUID   `json:"id"`
+	WorkspaceID  uuid.UUID   `json:"workspace_id"`
+	Position     int32       `json:"position"`
+	Name         string      `json:"name"`
+	Enabled      bool        `json:"enabled"`
+	Action       string      `json:"action"`
+	Kinds        []string    `json:"kinds"`
+	Sources      []string    `json:"sources"`
+	ServerIds    []uuid.UUID `json:"server_ids"`
+	Pattern      string      `json:"pattern"`
+	Exposure     string      `json:"exposure"`
+	OwnerUserID  *uuid.UUID  `json:"owner_user_id"`
+	OwnerGroupID *uuid.UUID  `json:"owner_group_id"`
+	Environment  string      `json:"environment"`
+	DeviceTypes  []string    `json:"device_types"`
+}
+
+func (q *Queries) UpsertAssetDiscoveryRule(ctx context.Context, arg UpsertAssetDiscoveryRuleParams) (int64, error) {
+	result, err := q.db.Exec(ctx, upsertAssetDiscoveryRule,
+		arg.ID,
+		arg.WorkspaceID,
+		arg.Position,
+		arg.Name,
+		arg.Enabled,
+		arg.Action,
+		arg.Kinds,
+		arg.Sources,
+		arg.ServerIds,
+		arg.Pattern,
+		arg.Exposure,
+		arg.OwnerUserID,
+		arg.OwnerGroupID,
+		arg.Environment,
+		arg.DeviceTypes,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const upsertAssetSettings = `-- name: UpsertAssetSettings :one
@@ -1680,7 +2036,7 @@ ON CONFLICT (workspace_id) DO UPDATE SET
     auto_discover = EXCLUDED.auto_discover, discover_hours = EXCLUDED.discover_hours,
     remind_days = EXCLUDED.remind_days, channel_ids = EXCLUDED.channel_ids,
     notify_owners = EXCLUDED.notify_owners, updated_at = now()
-RETURNING workspace_id, auto_discover, discover_hours, remind_days, channel_ids, notify_owners, last_discovery_at, updated_at
+RETURNING workspace_id, auto_discover, discover_hours, remind_days, channel_ids, notify_owners, last_discovery_at, updated_at, sources, source_state
 `
 
 type UpsertAssetSettingsParams struct {
@@ -1711,6 +2067,8 @@ func (q *Queries) UpsertAssetSettings(ctx context.Context, arg UpsertAssetSettin
 		&i.NotifyOwners,
 		&i.LastDiscoveryAt,
 		&i.UpdatedAt,
+		&i.Sources,
+		&i.SourceState,
 	)
 	return i, err
 }

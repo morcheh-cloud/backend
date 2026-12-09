@@ -26,37 +26,70 @@ import (
 // Asset discovery: finds what the workspace has that isn't in the inventory
 // or managed by Morche yet, from what Morche can already reach (passive: no
 // network scans). Sources: the open ports of each online server (databases
-// nobody added), Proxmox guests and cloud servers that aren't panel servers,
-// and DNS zones not listed as domains. Runs as job asset-discovery, on a
-// schedule per workspace or by hand.
+// nobody added), Proxmox/vSphere guests and cloud servers that aren't panel
+// servers, and DNS zones not listed as domains. Runs as job asset-discovery,
+// per source on its own schedule or by hand. The same machine seen by
+// several sources is one finding (asset_discovery_rules.go: merge), changes
+// to what was found are kept, and discovery rules ignore or list findings.
 
 const assetDiscoveryKind = "asset-discovery"
 
 // AssetDiscovery is one thing discovery found.
 type AssetDiscovery struct {
-	ID         string         `json:"id" format:"uuid"`
-	Key        string         `json:"key" doc:"Stable id of what was found, e.g. db:<server>:<port>"`
-	Kind       string         `json:"kind" enum:"database,virtual_machine,cloud_server,domain"`
-	Title      string         `json:"title"`
-	Detail     string         `json:"detail"`
-	Source     string         `json:"source" enum:"ports,proxmox,cloud,dns"`
-	ServerID   string         `json:"server_id,omitempty" format:"uuid"`
-	ServerName string         `json:"server_name,omitempty"`
-	Data       map[string]any `json:"data" doc:"What's needed to add it: engine, port, addresses…"`
-	State      string         `json:"state" enum:"new,accepted,ignored"`
-	AssetID    string         `json:"asset_id,omitempty" format:"uuid" doc:"The asset it was tracked as"`
-	Gone       bool           `json:"gone" doc:"Not seen the last time its source was read"`
-	FirstSeen  time.Time      `json:"first_seen"`
-	LastSeen   time.Time      `json:"last_seen"`
+	ID            string                 `json:"id" format:"uuid"`
+	Key           string                 `json:"key" doc:"Stable id of what was found, e.g. db:<server>:<port>"`
+	AlsoKeys      []string               `json:"also_keys" doc:"Keys of the same thing seen by other sources, merged into this one"`
+	Kind          string                 `json:"kind" enum:"database,virtual_machine,cloud_server,domain,network_device"`
+	Title         string                 `json:"title"`
+	Detail        string                 `json:"detail"`
+	Source        string                 `json:"source" enum:"ports,proxmox,cloud,dns,network"`
+	Sources       []string               `json:"sources" doc:"Every source that sees it (more than one when merged)"`
+	SeenIn        []AssetDiscoverySeen   `json:"seen_in" doc:"The other sources' view of a merged finding"`
+	ServerID      string                 `json:"server_id,omitempty" format:"uuid"`
+	ServerName    string                 `json:"server_name,omitempty"`
+	Data          map[string]any         `json:"data" doc:"What's needed to add it: engine, port, addresses…"`
+	State         string                 `json:"state" enum:"new,accepted,ignored"`
+	AssetID       string                 `json:"asset_id,omitempty" format:"uuid" doc:"The asset it was tracked as"`
+	Gone          bool                   `json:"gone" doc:"Not seen the last time its source was read"`
+	FirstSeen     time.Time              `json:"first_seen"`
+	LastSeen      time.Time              `json:"last_seen"`
+	Changes       []AssetDiscoveryChange `json:"changes" doc:"What discovery saw change, newest first"`
+	ChangedAt     *time.Time             `json:"changed_at,omitempty"`
+	ChangesUnseen bool                   `json:"changes_unseen" doc:"Changed since someone last marked its changes as seen"`
+	HandledBy     string                 `json:"handled_by,omitempty" doc:"Who set the state: a person's name, rule, or Morche"`
+	HandledAt     *time.Time             `json:"handled_at,omitempty"`
+	RuleID        string                 `json:"rule_id,omitempty" format:"uuid" doc:"The discovery rule that handled it"`
+	RuleName      string                 `json:"rule_name,omitempty"`
+}
+
+// AssetDiscoverySeen is how another source sees a merged finding.
+type AssetDiscoverySeen struct {
+	Source string `json:"source"`
+	Key    string `json:"key"`
+	Title  string `json:"title"`
+	Detail string `json:"detail"`
+}
+
+// AssetDiscoveryChange is one change discovery saw.
+type AssetDiscoveryChange struct {
+	At    time.Time `json:"at"`
+	Field string    `json:"field"`
+	From  string    `json:"from"`
+	To    string    `json:"to"`
 }
 
 type assetDiscoveryParams struct {
-	WorkspaceID string `json:"workspace_id"`
+	WorkspaceID string   `json:"workspace_id"`
+	Sources     []string `json:"sources,omitempty"`
 }
 
 // AssetDiscoveryResult is what a discovery run found.
 type AssetDiscoveryResult struct {
 	Found    int      `json:"found"`
+	Merged   int      `json:"merged"`
+	Changed  int      `json:"changed"`
+	Ignored  int      `json:"ignored" doc:"Ignored by a discovery rule"`
+	Listed   int      `json:"listed" doc:"Listed as assets by a discovery rule"`
 	Problems []string `json:"problems"`
 }
 
@@ -76,6 +109,7 @@ type discoveryFinding struct {
 	key, kind, title, detail, source string
 	server                           *uuid.UUID
 	data                             map[string]any
+	also                             []discoveryFinding // merged in from other sources
 }
 
 func (h *assetHandler) runDiscovery(ctx context.Context, t *jobs.Task) (any, error) {
@@ -89,6 +123,26 @@ func (h *assetHandler) runDiscovery(ctx context.Context, t *jobs.Task) (any, err
 	if err := h.q.TouchAssetDiscovery(ctx, ws); err != nil {
 		slog.Warn("assets: touch discovery", "error", err)
 	}
+	settings, err := h.settings(ctx, ws)
+	if err != nil {
+		return nil, err
+	}
+	toRead := p.Sources
+	if len(toRead) == 0 {
+		for _, s := range discoverySources {
+			if sourceSettingsOf(settings)[s].Enabled {
+				toRead = append(toRead, s)
+			}
+		}
+	}
+	want := func(s string) bool { return slices.Contains(toRead, s) }
+	states := sourceStatesOf(settings)
+	for _, s := range toRead {
+		st := states[s]
+		st.StartedAt = &started
+		states[s] = st
+	}
+	h.saveSourceStates(ctx, ws, states, toRead)
 
 	var (
 		mu       sync.Mutex
@@ -96,12 +150,14 @@ func (h *assetHandler) runDiscovery(ctx context.Context, t *jobs.Task) (any, err
 		covered  []string
 		answered []string
 		problems []string
+		bySource = map[string][]string{}
 	)
 	add := func(f discoveryFinding) { mu.Lock(); found = append(found, f); mu.Unlock() }
 	cover := func(key string) { mu.Lock(); covered = append(covered, key); mu.Unlock() }
-	problem := func(s string) {
+	problem := func(source, s string) {
 		mu.Lock()
 		problems = append(problems, s)
+		bySource[source] = append(bySource[source], s)
 		mu.Unlock()
 		t.Logf("%s", s)
 	}
@@ -120,80 +176,82 @@ func (h *assetHandler) runDiscovery(ctx context.Context, t *jobs.Task) (any, err
 	}
 
 	// 1. Databases listening on servers that nobody added.
-	t.Update(func(pr *jobs.Progress) { pr.Phase = "Reading open ports"; pr.ItemsTotal = len(servers) })
-	portsOK := true
-	var wg sync.WaitGroup
-	sem := make(chan struct{}, 4)
-	for _, s := range servers {
-		if s.Status != "online" {
-			continue
-		}
-		wg.Add(1)
-		go func(s sqlc.DiscoveryServersRow) {
-			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-			defer t.Update(func(pr *jobs.Progress) { pr.Items++ })
-			cctx, cancel := context.WithTimeout(ctx, 45*time.Second)
-			defer cancel()
-			var out string
-			err := h.servers.withConn(cctx, s.ID.String(), func(c *sshpool.Conn) (err error) {
-				out, err = run(cctx, c, "sh -c "+terminal.ShellQuote(ports.Script))
-				return err
-			})
-			if err != nil {
-				problem(fmt.Sprintf("%s: couldn't read open ports (%v)", s.Name, err))
-				mu.Lock()
-				portsOK = false
-				mu.Unlock()
-				return
+	if want("ports") {
+		t.Update(func(pr *jobs.Progress) { pr.Phase = "Reading open ports"; pr.ItemsTotal = len(servers) })
+		portsOK := true
+		var wg sync.WaitGroup
+		sem := make(chan struct{}, 4)
+		for _, s := range servers {
+			if s.Status != "online" {
+				continue
 			}
-			rep := ports.Parse(out, time.Now())
-			seen := map[string]bool{}
-			for _, op := range rep.Ports {
-				if op.Protocol != "tcp" {
-					continue
+			wg.Add(1)
+			go func(s sqlc.DiscoveryServersRow) {
+				defer wg.Done()
+				sem <- struct{}{}
+				defer func() { <-sem }()
+				defer t.Update(func(pr *jobs.Progress) { pr.Items++ })
+				cctx, cancel := context.WithTimeout(ctx, 45*time.Second)
+				defer cancel()
+				var out string
+				err := h.servers.withConn(cctx, s.ID.String(), func(c *sshpool.Conn) (err error) {
+					out, err = run(cctx, c, "sh -c "+terminal.ShellQuote(ports.Script))
+					return err
+				})
+				if err != nil {
+					problem("ports", fmt.Sprintf("%s: couldn't read open ports (%v)", s.Name, err))
+					mu.Lock()
+					portsOK = false
+					mu.Unlock()
+					return
 				}
-				engine := engineOfService(op.Service)
-				if engine == "" {
-					continue
-				}
-				key := fmt.Sprintf("db:%s:%d", s.ID, op.Port)
-				if seen[key] {
-					continue
-				}
-				seen[key] = true
-				container := ""
-				if op.Container != nil {
-					container = op.Container.Name
-				}
-				if databaseKnown(dbs, s, op.Port, container) {
-					cover(key)
-					continue
-				}
-				sid := s.ID
-				data := map[string]any{"engine": engine, "port": op.Port, "server_id": s.ID.String(), "server_name": s.Name,
-					"host": s.Host, "exposure": op.Exposure, "service": op.Service}
-				detail := fmt.Sprintf("%s on port %d of %s (%s)", op.Service, op.Port, s.Name, op.Exposure)
-				if container != "" {
-					data["container"] = container
-					if op.Container.TargetPort > 0 {
-						data["container_port"] = op.Container.TargetPort
+				rep := ports.Parse(out, time.Now())
+				seen := map[string]bool{}
+				for _, op := range rep.Ports {
+					if op.Protocol != "tcp" {
+						continue
 					}
-					detail += ", in container " + container
+					engine := engineOfService(op.Service)
+					if engine == "" {
+						continue
+					}
+					key := fmt.Sprintf("db:%s:%d", s.ID, op.Port)
+					if seen[key] {
+						continue
+					}
+					seen[key] = true
+					container := ""
+					if op.Container != nil {
+						container = op.Container.Name
+					}
+					if databaseKnown(dbs, s, op.Port, container) {
+						cover(key)
+						continue
+					}
+					sid := s.ID
+					data := map[string]any{"engine": engine, "port": op.Port, "server_id": s.ID.String(), "server_name": s.Name,
+						"host": s.Host, "exposure": op.Exposure, "service": op.Service}
+					detail := fmt.Sprintf("%s on port %d of %s (%s)", op.Service, op.Port, s.Name, op.Exposure)
+					if container != "" {
+						data["container"] = container
+						if op.Container.TargetPort > 0 {
+							data["container_port"] = op.Container.TargetPort
+						}
+						detail += ", in container " + container
+					}
+					add(discoveryFinding{key: key, kind: "database", source: "ports", server: &sid,
+						title: fmt.Sprintf("%s on %s", op.Service, s.Name), detail: detail, data: data})
 				}
-				add(discoveryFinding{key: key, kind: "database", source: "ports", server: &sid,
-					title: fmt.Sprintf("%s on %s", op.Service, s.Name), detail: detail, data: data})
-			}
-		}(s)
-	}
-	wg.Wait()
-	if portsOK {
-		answered = append(answered, "ports")
+			}(s)
+		}
+		wg.Wait()
+		if portsOK {
+			answered = append(answered, "ports")
+		}
 	}
 
-	// 2. Proxmox guests that aren't panel servers.
-	if h.pve != nil {
+	// 2. Proxmox and vSphere guests that aren't panel servers.
+	if h.pve != nil && want("proxmox") {
 		t.Update(func(pr *jobs.Progress) { pr.Phase = "Reading virtual machine platforms" })
 		clusters, _ := h.q.DiscoveryPVEClusters(ctx, ws)
 		links, _ := h.q.DiscoveryPVELinks(ctx, ws)
@@ -201,7 +259,7 @@ func (h *assetHandler) runDiscovery(ctx context.Context, t *jobs.Task) (any, err
 		for _, c := range clusters {
 			guests, err := h.pve.guestsOf(ctx, c)
 			if err != nil {
-				problem(fmt.Sprintf("%s: couldn't list machines (%v)", c.Name, err))
+				problem("proxmox", fmt.Sprintf("%s: couldn't list machines (%v)", c.Name, err))
 				ok = false
 				continue
 			}
@@ -240,7 +298,7 @@ func (h *assetHandler) runDiscovery(ctx context.Context, t *jobs.Task) (any, err
 				}
 				add(discoveryFinding{key: key, kind: "virtual_machine", source: "proxmox", title: g.Name + " (" + c.Name + ")", detail: detail,
 					data: map[string]any{"cluster_id": c.ID.String(), "cluster_name": c.Name, "vmid": g.VMID, "name": g.Name,
-						"guest_kind": g.Kind, "os": g.OS, "node": g.Node, "status": g.Status, "ips": g.IPs, "cpus": g.CPUs, "maxmem": g.MaxMem, "maxdisk": g.MaxDisk}})
+						"guest_kind": g.Kind, "os": g.OS, "node": g.Node, "status": g.Status, "ips": nonNil(g.IPs), "cpus": g.CPUs, "maxmem": g.MaxMem, "maxdisk": g.MaxDisk}})
 			}
 		}
 		if ok {
@@ -249,20 +307,20 @@ func (h *assetHandler) runDiscovery(ctx context.Context, t *jobs.Task) (any, err
 	}
 
 	// 3. Cloud servers that aren't panel servers.
-	if h.cloud != nil {
+	if h.cloud != nil && want("cloud") {
 		t.Update(func(pr *jobs.Progress) { pr.Phase = "Reading cloud accounts" })
 		accounts, _ := h.q.DiscoveryCloudAccounts(ctx, ws)
 		ok := true
 		for _, a := range accounts {
 			list, _, err := h.cloud.read(ctx, a, false)
 			if err != nil {
-				problem(fmt.Sprintf("%s: couldn't list servers (%v)", a.Name, err))
+				problem("cloud", fmt.Sprintf("%s: couldn't list servers (%v)", a.Name, err))
 				ok = false
 				continue
 			}
 			for _, s := range list.Servers {
 				key := fmt.Sprintf("cloud:%s:%s", a.ID, s.ID)
-				var ips []string
+				ips := []string{}
 				linked := false
 				for _, ad := range s.Addresses {
 					ips = append(ips, ad.IP)
@@ -289,7 +347,7 @@ func (h *assetHandler) runDiscovery(ctx context.Context, t *jobs.Task) (any, err
 	}
 
 	// 4. DNS zones not listed as domains.
-	if h.dns != nil {
+	if h.dns != nil && want("dns") {
 		t.Update(func(pr *jobs.Progress) { pr.Phase = "Reading DNS zones" })
 		rows, err := h.q.ListAssets(ctx, ws)
 		if err != nil {
@@ -308,27 +366,24 @@ func (h *assetHandler) runDiscovery(ctx context.Context, t *jobs.Task) (any, err
 			zctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 			zones, err := h.dns.zonesFor(zctx, s)
 			cancel()
-			{
-				if err == nil {
-					for _, z := range zones {
-						name := strings.ToLower(strings.TrimSuffix(z.Name, "."))
-						if z.Type != "Primary" || name == "" || strings.HasSuffix(name, ".arpa") || !strings.Contains(name, ".") || seen[name] {
-							continue
-						}
-						seen[name] = true
-						key := "zone:" + name
-						if domains[name] {
-							cover(key)
-							continue
-						}
-						add(discoveryFinding{key: key, kind: "domain", source: "dns", title: name, detail: dnsZoneSourceText(s),
-							data: map[string]any{"zone": name, "dns_server_id": s.ID.String(), "dns_server_name": s.Name}})
-					}
-				}
-			}
 			if err != nil {
-				problem(fmt.Sprintf("%s: couldn't list zones (%v)", s.Name, err))
+				problem("dns", fmt.Sprintf("%s: couldn't list zones (%v)", s.Name, err))
 				ok = false
+				continue
+			}
+			for _, z := range zones {
+				name := strings.ToLower(strings.TrimSuffix(z.Name, "."))
+				if z.Type != "Primary" || name == "" || strings.HasSuffix(name, ".arpa") || !strings.Contains(name, ".") || seen[name] {
+					continue
+				}
+				seen[name] = true
+				key := "zone:" + name
+				if domains[name] {
+					cover(key)
+					continue
+				}
+				add(discoveryFinding{key: key, kind: "domain", source: "dns", title: name, detail: dnsZoneSourceText(s),
+					data: map[string]any{"zone": name, "dns_server_id": s.ID.String(), "dns_server_name": s.Name}})
 			}
 		}
 		if ok {
@@ -336,12 +391,30 @@ func (h *assetHandler) runDiscovery(ctx context.Context, t *jobs.Task) (any, err
 		}
 	}
 
-	for _, f := range found {
-		data, _ := json.Marshal(f.data)
-		if err := h.q.UpsertAssetDiscovery(ctx, sqlc.UpsertAssetDiscoveryParams{
-			WorkspaceID: ws, Key: f.key, Kind: f.kind, Title: f.title, Detail: f.detail, Source: f.source,
-			ServerID: f.server, Data: data,
-		}); err != nil {
+	// 5. Devices on the network: switches, routers, printers, cameras…
+	var managed []string
+	if want("network") {
+		devices, keys, ok := h.discoverNetwork(ctx, t, ws, servers, func(s string) { problem("network", s) })
+		for _, f := range devices {
+			add(f)
+		}
+		managed = keys
+		if ok {
+			answered = append(answered, "network")
+		}
+	}
+
+	t.Update(func(pr *jobs.Progress) { pr.Phase = "Saving what was found" })
+	before := len(found)
+	found = mergeFindings(found)
+	res := AssetDiscoveryResult{Found: len(found), Merged: before - len(found), Problems: problems}
+	changed, err := h.saveFindings(ctx, ws, found)
+	if err != nil {
+		return nil, err
+	}
+	res.Changed = changed
+	if len(managed) > 0 {
+		if err := h.q.AcceptManagedDiscoveries(ctx, sqlc.AcceptManagedDiscoveriesParams{WorkspaceID: ws, Keys: managed}); err != nil {
 			return nil, err
 		}
 	}
@@ -351,15 +424,46 @@ func (h *assetHandler) runDiscovery(ctx context.Context, t *jobs.Task) (any, err
 		}
 	}
 	if len(answered) > 0 {
-		if err := h.q.MarkGoneAssetDiscoveries(ctx, sqlc.MarkGoneAssetDiscoveriesParams{WorkspaceID: ws, Sources: answered, Since: started}); err != nil {
+		gone, err := h.q.MarkGoneAssetDiscoveries(ctx, sqlc.MarkGoneAssetDiscoveriesParams{WorkspaceID: ws, Sources: answered, Since: started})
+		if err != nil {
 			return nil, err
 		}
+		for _, g := range gone {
+			if g.AssetID != nil {
+				h.event(ctx, *g.AssetID, "Discovery", "gone", []AssetChange{{Field: "Seen by discovery", From: "Yes", To: "Not any more"}})
+			}
+		}
 	}
-	t.Logf("Found %d unlisted item(s)", len(found))
-	if problems == nil {
-		problems = []string{}
+	if res.Ignored, res.Listed, err = h.applyDiscoveryRules(ctx, ws, nil); err != nil {
+		problems = append(problems, "Discovery rules: "+err.Error())
+		res.Problems = problems
 	}
-	return AssetDiscoveryResult{Found: len(found), Problems: problems}, nil
+
+	// How each source went, for the Sources settings.
+	finished := time.Now()
+	for _, s := range toRead {
+		st := states[s]
+		st.FinishedAt = &finished
+		st.OK = slices.Contains(answered, s)
+		st.Problems = nonNil(bySource[s])
+		st.Found = 0
+		for _, f := range found {
+			if slices.Contains(sourcesOfFinding(f), s) {
+				st.Found++
+			}
+		}
+		states[s] = st
+	}
+	h.saveSourceStates(ctx, ws, states, toRead)
+
+	t.Logf("Found %d unlisted item(s), %d merged, %d changed", res.Found, res.Merged, res.Changed)
+	if res.Ignored+res.Listed > 0 {
+		t.Logf("Discovery rules: %d ignored, %d listed", res.Ignored, res.Listed)
+	}
+	if res.Problems == nil {
+		res.Problems = []string{}
+	}
+	return res, nil
 }
 
 // databaseKnown: a database of the workspace already watches this port.
@@ -382,18 +486,29 @@ func databaseKnown(dbs []sqlc.DiscoveryDatabasesRow, s sqlc.DiscoveryServersRow,
 
 func toAssetDiscovery(d sqlc.ListAssetDiscoveriesRow) AssetDiscovery {
 	out := AssetDiscovery{
-		ID: d.ID.String(), Key: d.Key, Kind: d.Kind, Title: d.Title, Detail: d.Detail, Source: d.Source,
+		ID: d.ID.String(), Key: d.Key, AlsoKeys: nonNil(d.AlsoKeys), Kind: d.Kind, Title: d.Title, Detail: d.Detail, Source: d.Source,
 		ServerID: idString(d.ServerID), ServerName: d.ServerName, Data: map[string]any{}, State: d.State,
 		AssetID: idString(d.AssetID), Gone: d.Gone, FirstSeen: d.FirstSeen, LastSeen: d.LastSeen,
+		Changes: []AssetDiscoveryChange{}, ChangedAt: d.ChangedAt, HandledBy: d.HandledBy, HandledAt: d.HandledAt,
+		RuleID: idString(d.RuleID), RuleName: d.RuleName, SeenIn: []AssetDiscoverySeen{},
 	}
 	_ = json.Unmarshal(d.Data, &out.Data)
+	_ = json.Unmarshal(d.Changes, &out.Changes)
+	out.Sources = dataSources(out.Data, d.Source)
+	if raw, err := json.Marshal(out.Data["seen_in"]); err == nil {
+		_ = json.Unmarshal(raw, &out.SeenIn)
+	}
+	if out.SeenIn == nil {
+		out.SeenIn = []AssetDiscoverySeen{}
+	}
+	out.ChangesUnseen = d.ChangedAt != nil && (d.ChangesSeenAt == nil || d.ChangedAt.After(*d.ChangesSeenAt))
 	return out
 }
 
 // trackBody turns a finding into a hand-entered asset.
-func trackBody(d sqlc.AssetDiscovery) AssetBody {
+func trackBody(kind, title, detail string, raw []byte) AssetBody {
 	data := map[string]any{}
-	_ = json.Unmarshal(d.Data, &data)
+	_ = json.Unmarshal(raw, &data)
 	s := func(k string) string {
 		switch v := data[k].(type) {
 		case string:
@@ -403,8 +518,8 @@ func trackBody(d sqlc.AssetDiscovery) AssetBody {
 		}
 		return ""
 	}
-	b := AssetBody{Name: d.Title, Description: d.Detail, Lifecycle: "active", Fields: map[string]string{}}
-	switch d.Kind {
+	b := AssetBody{Name: title, Description: detail, Lifecycle: "active", Fields: map[string]string{}}
+	switch kind {
 	case "database":
 		b.Kind, b.Category = "service", "Database ("+s("service")+")"
 		b.Fields["Server"], b.Fields["Port"] = s("server_name"), s("port")
@@ -432,11 +547,44 @@ func trackBody(d sqlc.AssetDiscovery) AssetBody {
 	case "domain":
 		b.Kind, b.Category, b.Name = "domain", "Domain", s("zone")
 		b.Fields["DNS server"] = s("dns_server_name")
+	case "network_device":
+		b.Kind, b.Category, b.Name = "hardware", cmpOr(s("type_label"), "Network device"), cmpOr(s("name"), title)
+		b.Vendor, b.Model, b.SerialNumber = s("vendor"), s("model"), s("serial")
+		if m := s("mac"); m != "" {
+			b.Fields["MAC address"] = m
+		}
+		if f := s("firmware"); f != "" {
+			b.Fields["Firmware"] = f
+		}
+		if a := s("attached_text"); a != "" {
+			b.Fields["Plugged into"] = a
+		}
+		if snmp, ok := data["snmp"].(map[string]any); ok {
+			if l, _ := snmp["location"].(string); l != "" {
+				b.Location = l
+			}
+		}
 	default:
 		b.Kind = "other"
 	}
+	if ips, ok := data["ips"].([]any); ok && len(ips) > 0 {
+		b.Fields["Addresses"] = discoveryText(ips)
+	}
+	if seen, ok := data["seen_in"].([]any); ok && len(seen) > 0 {
+		var titles []string
+		for _, x := range seen {
+			if m, ok := x.(map[string]any); ok {
+				if t, _ := m["title"].(string); t != "" {
+					titles = append(titles, t)
+				}
+			}
+		}
+		if len(titles) > 0 {
+			b.Fields["Also seen as"] = strings.Join(titles, ", ")
+		}
+	}
 	if b.Name == "" {
-		b.Name = d.Title
+		b.Name = title
 	}
 	return b
 }
@@ -484,18 +632,33 @@ func registerAssetDiscovery(api huma.API, h *assetHandler) {
 		Method:        http.MethodPost,
 		Path:          "/workspaces/{id}/asset-discovery",
 		Summary:       "Look for unlisted assets now",
-		Description:   "Reads each online server's open ports and the workspace's Proxmox clusters, cloud accounts and DNS servers. Runs as a background job (kind `asset-discovery`).",
+		Description:   "Reads the sources that are on (or only the ones named): each online server's open ports, the workspace's Proxmox/vSphere connections, cloud accounts and DNS servers. Runs as a background job (kind `asset-discovery`).",
 		Tags:          tags,
 		DefaultStatus: http.StatusAccepted,
-	}, func(ctx context.Context, in *WorkspacePath) (*JobOutput, error) {
+	}, func(ctx context.Context, in *struct {
+		WorkspacePath
+		Body *struct {
+			Sources []string `json:"sources,omitempty" maxItems:"5" doc:"Only these sources, even when turned off; empty = every source that's on"`
+		} `required:"false"`
+	}) (*JobOutput, error) {
 		w, err := h.q.GetWorkspace(ctx, uuid.MustParse(in.ID))
 		if err != nil {
 			return nil, internalError(err)
 		}
-		return submit(ctx, h.servers.jobs, jobs.Spec{
-			Kind: assetDiscoveryKind, Title: "Find assets in " + w.Name,
-			Params: assetDiscoveryParams{WorkspaceID: in.ID},
-		})
+		params := assetDiscoveryParams{WorkspaceID: in.ID}
+		title := "Find assets in " + w.Name
+		if in.Body != nil && len(in.Body.Sources) > 0 {
+			for _, s := range in.Body.Sources {
+				if !slices.Contains(discoverySources, s) {
+					return nil, fieldError("body.sources", "Unknown source "+s, s)
+				}
+			}
+			params.Sources = in.Body.Sources
+			if len(params.Sources) == 1 {
+				title = "Read " + sourceLabels[params.Sources[0]] + " in " + w.Name
+			}
+		}
+		return submit(ctx, h.servers.jobs, jobs.Spec{Kind: assetDiscoveryKind, Title: title, Params: params})
 	})
 
 	huma.Register(api, huma.Operation{
@@ -511,16 +674,36 @@ func registerAssetDiscovery(api huma.API, h *assetHandler) {
 			State string   `json:"state" enum:"new,ignored"`
 		}
 	}) (*struct{}, error) {
-		ids := make([]uuid.UUID, 0, len(in.Body.IDs))
-		for _, s := range in.Body.IDs {
-			id, err := uuid.Parse(s)
-			if err != nil {
-				return nil, fieldError("body.ids", "Not a finding id", s)
-			}
-			ids = append(ids, id)
+		ids, err := findingIDs(in.Body.IDs)
+		if err != nil {
+			return nil, err
 		}
 		if err := h.q.SetAssetDiscoveryState(ctx, sqlc.SetAssetDiscoveryStateParams{
-			WorkspaceID: uuid.MustParse(in.ID), Ids: ids, State: in.Body.State,
+			WorkspaceID: uuid.MustParse(in.ID), Ids: ids, State: in.Body.State, HandledBy: byName(principalOf(ctx)),
+		}); err != nil {
+			return nil, internalError(err)
+		}
+		return nil, nil
+	})
+
+	huma.Register(api, huma.Operation{
+		OperationID: "seen-asset-discovery-changes",
+		Method:      http.MethodPost,
+		Path:        "/workspaces/{id}/asset-discoveries/seen",
+		Summary:     "Mark findings' changes as seen",
+		Tags:        tags,
+	}, func(ctx context.Context, in *struct {
+		WorkspacePath
+		Body struct {
+			IDs []string `json:"ids" minItems:"1" maxItems:"1000"`
+		}
+	}) (*struct{}, error) {
+		ids, err := findingIDs(in.Body.IDs)
+		if err != nil {
+			return nil, err
+		}
+		if err := h.q.SeenAssetDiscoveryChanges(ctx, sqlc.SeenAssetDiscoveryChangesParams{
+			WorkspaceID: uuid.MustParse(in.ID), Ids: ids,
 		}); err != nil {
 			return nil, internalError(err)
 		}
@@ -531,40 +714,91 @@ func registerAssetDiscovery(api huma.API, h *assetHandler) {
 		OperationID:   "track-asset-discovery",
 		Method:        http.MethodPost,
 		Path:          "/workspaces/{id}/asset-discoveries/track",
-		Summary:       "List a finding as an asset without managing it",
-		Description:   "Adds an asset entered by hand from what was found (an unmanaged database, a machine, a domain). To manage it in Morche instead, add it in its own section: the finding is accepted by itself on the next look.",
+		Summary:       "List findings as assets without managing them",
+		Description:   "Adds an asset entered by hand from each finding (an unmanaged database, a cloud server, a domain). To manage one in Morche instead, add it in its own section: the finding is accepted by itself on the next look. Give `id` for one or `ids` for several; machines on a connected platform are skipped (they're in the inventory already).",
 		Tags:          tags,
 		DefaultStatus: http.StatusCreated,
 	}, func(ctx context.Context, in *struct {
 		WorkspacePath
 		Body struct {
-			ID string `json:"id" format:"uuid"`
+			ID  string   `json:"id,omitempty" format:"uuid"`
+			IDs []string `json:"ids,omitempty" maxItems:"500"`
 		}
-	}) (*AssetOutput, error) {
+	}) (*struct {
+		Body struct {
+			Items   []Asset `json:"items"`
+			Skipped int     `json:"skipped" doc:"Findings that were already listed, or are machines on a platform"`
+		}
+	}, error) {
 		ws := uuid.MustParse(in.ID)
-		d, err := h.q.GetAssetDiscovery(ctx, sqlc.GetAssetDiscoveryParams{WorkspaceID: ws, ID: uuid.MustParse(in.Body.ID)})
-		if isNotFound(err) {
-			return nil, huma.Error404NotFound("finding not found")
+		raw := in.Body.IDs
+		if in.Body.ID != "" {
+			raw = append(raw, in.Body.ID)
 		}
-		if err != nil {
-			return nil, internalError(err)
+		if len(raw) == 0 {
+			return nil, fieldError("body.ids", "Pick a finding", nil)
 		}
-		if d.AssetID != nil {
-			return nil, huma.Error409Conflict("This finding is already listed as an asset")
-		}
-		id, err := h.create(ctx, ws, trackBody(d))
+		ids, err := findingIDs(raw)
 		if err != nil {
 			return nil, err
 		}
-		if err := h.q.SetAssetDiscoveryAsset(ctx, sqlc.SetAssetDiscoveryAssetParams{ID: d.ID, AssetID: &id}); err != nil {
-			return nil, internalError(err)
+		out := &struct {
+			Body struct {
+				Items   []Asset `json:"items"`
+				Skipped int     `json:"skipped" doc:"Findings that were already listed, or are machines on a platform"`
+			}
+		}{}
+		out.Body.Items = []Asset{}
+		by := byName(principalOf(ctx))
+		for _, fid := range ids {
+			d, err := h.q.GetAssetDiscovery(ctx, sqlc.GetAssetDiscoveryParams{WorkspaceID: ws, ID: fid})
+			if isNotFound(err) {
+				if len(ids) == 1 {
+					return nil, huma.Error404NotFound("finding not found")
+				}
+				out.Body.Skipped++
+				continue
+			}
+			if err != nil {
+				return nil, internalError(err)
+			}
+			if d.AssetID != nil || d.Kind == "virtual_machine" {
+				if len(ids) == 1 {
+					return nil, huma.Error409Conflict("This finding is already listed as an asset")
+				}
+				out.Body.Skipped++
+				continue
+			}
+			id, err := h.create(ctx, ws, trackBody(d.Kind, d.Title, d.Detail, d.Data))
+			if err != nil {
+				return nil, err
+			}
+			if err := h.q.SetAssetDiscoveryAsset(ctx, sqlc.SetAssetDiscoveryAssetParams{ID: d.ID, AssetID: &id, HandledBy: by}); err != nil {
+				return nil, internalError(err)
+			}
+			a, _, err := h.load(ctx, id.String())
+			if err != nil {
+				return nil, err
+			}
+			out.Body.Items = append(out.Body.Items, a)
 		}
-		a, _, err := h.load(ctx, id.String())
-		if err != nil {
-			return nil, err
-		}
-		return &AssetOutput{a}, nil
+		return out, nil
 	})
+
+	registerAssetDiscoveryRules(api, h)
+	registerAssetNetwork(api, h)
+}
+
+func findingIDs(raw []string) ([]uuid.UUID, error) {
+	ids := make([]uuid.UUID, 0, len(raw))
+	for _, s := range raw {
+		id, err := uuid.Parse(s)
+		if err != nil {
+			return nil, fieldError("body.ids", "Not a finding id", s)
+		}
+		ids = append(ids, id)
+	}
+	return ids, nil
 }
 
 // startAssetLoops runs scheduled discovery and expiry/review reminders.
@@ -579,23 +813,53 @@ func startAssetLoops(h *assetHandler) {
 	}()
 }
 
+// discoverDue queues a run for each workspace with a source due: each
+// source that's on has its own interval (0 = the workspace's).
 func (h *assetHandler) discoverDue() {
 	ctx := context.Background()
-	due, err := h.q.AssetWorkspacesDueForDiscovery(ctx)
+	rows, err := h.q.AssetWorkspacesDueForDiscovery(ctx)
 	if err != nil {
 		slog.Warn("assets: workspaces due", "error", err)
 		return
 	}
-	for _, ws := range due {
-		w, err := h.q.GetWorkspace(ctx, ws)
+	now := time.Now()
+	for _, r := range rows {
+		set := sourceSettings(r.Sources)
+		states := sourceStates(r.SourceState)
+		var due []string
+		for _, s := range discoverySources {
+			if !set[s].Enabled {
+				continue
+			}
+			hours := set[s].Hours
+			if hours == 0 {
+				hours = int(r.DiscoverHours)
+			}
+			last := states[s].last()
+			if last == nil {
+				last = r.LastDiscoveryAt
+			}
+			if last == nil || now.Sub(*last) >= time.Duration(hours)*time.Hour {
+				due = append(due, s)
+			}
+		}
+		if len(due) == 0 {
+			continue
+		}
+		w, err := h.q.GetWorkspace(ctx, r.ID)
 		if err != nil {
 			continue
 		}
 		// Marked now so a slow run isn't queued again.
-		_ = h.q.TouchAssetDiscovery(ctx, ws)
+		for _, s := range due {
+			st := states[s]
+			st.StartedAt = &now
+			states[s] = st
+		}
+		h.saveSourceStates(ctx, r.ID, states, due)
 		if _, err := h.servers.jobs.Submit(ctx, jobs.Spec{
 			Kind: assetDiscoveryKind, Title: "Find assets in " + w.Name,
-			Params: assetDiscoveryParams{WorkspaceID: ws.String()},
+			Params: assetDiscoveryParams{WorkspaceID: r.ID.String(), Sources: due},
 		}); err != nil {
 			slog.Warn("assets: queue discovery", "error", err)
 		}
