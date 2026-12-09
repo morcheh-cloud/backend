@@ -254,6 +254,16 @@ func (h *assetHandler) checkController(ctx context.Context, ws uuid.UUID, b *Net
 	return via, nil
 }
 
+// samePlace: a saved controller still points where its secret and an
+// admin's allowance were given for: same kind, same origin, reached the
+// same way (from Morche or through the same server), and not with its
+// certificate check turned off since.
+func samePlace(old sqlc.NetworkController, b NetworkController) bool {
+	return old.Kind == b.Kind && sameOrigin(old.Url, normalURL(b.URL)) &&
+		strings.TrimSpace(b.ViaServerID) == idString(old.ViaServerID) &&
+		(!old.VerifyTls || b.VerifyTLS)
+}
+
 // normalURL is the address as checkController stores it.
 func normalURL(raw string) string {
 	u := strings.TrimRight(strings.TrimSpace(raw), "/")
@@ -520,7 +530,7 @@ func registerAssetNetwork(api huma.API, h *assetHandler) {
 		b := in.Body
 		// An admin's earlier allowance, and the saved password, stay only
 		// while the controller is still the same kind at the same place.
-		same := sameOrigin(old.Url, normalURL(b.URL)) && old.Kind == b.Kind
+		same := samePlace(old, b)
 		via, err := h.checkController(ctx, ws, &b, old.AllowInternal && same)
 		if err != nil {
 			return nil, err
@@ -529,7 +539,7 @@ func registerAssetNetwork(api huma.API, h *assetHandler) {
 		if !same {
 			keep = nil
 			if b.Password == "" {
-				return nil, fieldError("body.password", "The address changed: enter the password again", nil)
+				return nil, fieldError("body.password", "Where or how it's reached changed: enter the password again", nil)
 			}
 		}
 		if _, err := h.q.UpdateNetworkController(ctx, sqlc.UpdateNetworkControllerParams{WorkspaceID: ws, ID: old.ID, Name: b.Name,
@@ -577,7 +587,7 @@ func registerAssetNetwork(api huma.API, h *assetHandler) {
 		if in.Body.SavedID != "" {
 			if id, err := uuid.Parse(in.Body.SavedID); err == nil {
 				if old, err := h.q.GetNetworkController(ctx, sqlc.GetNetworkControllerParams{WorkspaceID: ws, ID: id}); err == nil &&
-					old.Kind == b.Kind && sameOrigin(old.Url, normalURL(b.URL)) {
+					samePlace(old, b) {
 					saved = &old
 				}
 			}
