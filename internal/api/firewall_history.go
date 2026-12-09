@@ -77,7 +77,18 @@ type fwActor struct {
 	name string
 }
 
+type actorKey struct{}
+
+// withActor names who a background job's changes are for, since a job's
+// context has no caller.
+func withActor(ctx context.Context, a fwActor) context.Context {
+	return context.WithValue(ctx, actorKey{}, a)
+}
+
 func actorOf(ctx context.Context) fwActor {
+	if a, ok := ctx.Value(actorKey{}).(fwActor); ok {
+		return a
+	}
 	p := principalOf(ctx)
 	if p == nil {
 		return fwActor{}

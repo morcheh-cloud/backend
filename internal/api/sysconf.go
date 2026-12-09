@@ -44,13 +44,13 @@ const (
 	cfgExitPending = 72
 )
 
-var configAreas = []string{"hosts", "dns", "clock", "network", "repos"}
+var configAreas = []string{"hosts", "dns", "clock", "network", "repos", "ssh", "swap"}
 
 // ---- Types ----
 
 type ConfigChange struct {
 	ID        string    `json:"id" format:"uuid"`
-	Area      string    `json:"area" enum:"hosts,dns,clock,network,repos"`
+	Area      string    `json:"area" enum:"hosts,dns,clock,network,repos,ssh,swap"`
 	Summary   string    `json:"summary" example:"Add 10.0.0.5 db.internal"`
 	User      string    `json:"user" doc:"Who made it"`
 	Status    string    `json:"status" enum:"applied,pending,undone" doc:"pending = waiting for Keep it; undone = taken back by the timer or Undo now"`
@@ -83,7 +83,7 @@ type ConfigPending struct {
 
 type ConfigChangesInput struct {
 	ID   string `path:"id" format:"uuid"`
-	Area string `query:"area" required:"false" enum:"hosts,dns,clock,network,repos"`
+	Area string `query:"area" required:"false" enum:"hosts,dns,clock,network,repos,ssh,swap"`
 }
 
 type ConfigChangeInput struct {
@@ -93,7 +93,7 @@ type ConfigChangeInput struct {
 
 type ConfigAreaInput struct {
 	ID   string `path:"id" format:"uuid"`
-	Area string `path:"area" enum:"hosts,dns,clock,network,repos"`
+	Area string `path:"area" enum:"hosts,dns,clock,network,repos,ssh,swap"`
 }
 
 // ---- Reading ----
@@ -210,6 +210,9 @@ type configPlan struct {
 	// files are put back when Apply fails or the change is undone.
 	Check, Apply, Undo string
 	Risky              bool
+	// SignIn makes a risky change prove Morche can still sign in, not only
+	// reach the port (sshd's own settings can lock it out).
+	SignIn bool
 }
 
 var configLocks sync.Map
@@ -296,7 +299,7 @@ func (h *serverHandler) configChange(ctx context.Context, id, expect string, bui
 		case res.code != 0:
 			return huma.Error422UnprocessableEntity(fmt.Sprintf("The change failed (exit %d): %s", res.code, configMessage(res.output, "")))
 		}
-		if p.Risky && !h.reachable(ctx, id) {
+		if p.Risky && !h.stillReachable(ctx, id, p.SignIn) {
 			_, _ = sh.run(ctx, configUndoScript(p.Area))
 			return huma.Error422UnprocessableEntity("That change would have cut Morche off from this server, so it was undone.")
 		}

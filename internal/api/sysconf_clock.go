@@ -290,38 +290,7 @@ func registerConfigClock(api huma.API, h *serverHandler) {
 		Description: "Writes /etc/hostname, sets the running name and (with fix_hosts) points 127.0.1.1 in /etc/hosts at it. Morche's own name for the server stays as it is.",
 		Tags:        tags,
 	}, func(ctx context.Context, in *HostnameInput) (*struct{ Body ClockOverview }, error) {
-		b := in.Body
-		if !sysconf.ValidHostname(b.Hostname) {
-			return nil, fieldError("body.hostname", "Use letters, digits, hyphens and dots; no spaces", b.Hostname)
-		}
-		if strings.ContainsAny(b.PrettyHostname, "\n\r\x00'\"\\`$") {
-			return nil, fieldError("body.pretty_hostname", "Keep it to plain text", b.PrettyHostname)
-		}
-		_, err := h.configChange(ctx, in.ID, "", func(sh *rootShell) (configPlan, error) {
-			files, _, err := readConfigFiles(ctx, sh, hostnamePath, hostsPath)
-			if err != nil {
-				return configPlan{}, err
-			}
-			old, _ := sh.run(ctx, "hostname")
-			old = strings.TrimSpace(old)
-			q := terminal.ShellQuote(b.Hostname)
-			p := configPlan{
-				Area: "clock", Summary: "Rename to " + b.Hostname,
-				Read:   []string{hostnamePath, hostsPath},
-				Writes: []configWrite{{Path: hostnamePath, Text: b.Hostname + "\n"}},
-				Apply:  "hostname " + q + " && { ! command -v hostnamectl >/dev/null 2>&1 || hostnamectl set-hostname " + q + " 2>/dev/null || true; }",
-				Undo:   `hostname "$(cat /etc/hostname)"; command -v hostnamectl >/dev/null 2>&1 && hostnamectl set-hostname "$(cat /etc/hostname)" 2>/dev/null`,
-			}
-			if b.PrettyHostname != "" {
-				p.Apply += " && { hostnamectl set-hostname --pretty " + terminal.ShellQuote(b.PrettyHostname) + " 2>/dev/null || true; }"
-			}
-			if b.FixHosts {
-				hosts, _ := fileText(files, hostsPath)
-				p.Writes = append(p.Writes, configWrite{Path: hostsPath, Text: sysconf.SetHostname(hosts, old, b.Hostname)})
-			}
-			return p, nil
-		})
-		if err != nil {
+		if err := h.setHostname(ctx, in.ID, in.Body); err != nil {
 			return nil, err
 		}
 		o, err := h.clockOverview(ctx, in.ID)
@@ -339,82 +308,7 @@ func registerConfigClock(api huma.API, h *serverHandler) {
 		Description: "Each field left out stays as it is. Time servers go into chrony's config or Morche's timesyncd drop-in, then the service restarts.",
 		Tags:        tags,
 	}, func(ctx context.Context, in *ClockInput) (*struct{ Body ClockOverview }, error) {
-		b := in.Body
-		if b.Timezone != "" && !validTimezone(b.Timezone) {
-			return nil, fieldError("body.timezone", "Not a time zone name", b.Timezone)
-		}
-		for i, s := range b.Servers {
-			if !sysconf.ValidServerName(s) {
-				return nil, fieldError("body.servers["+itoa(i)+"]", "Give a host name or an IP address", s)
-			}
-		}
-		_, err := h.configChange(ctx, in.ID, b.Revision, func(sh *rootShell) (configPlan, error) {
-			f, files, _, err := h.clockFacts(ctx, sh)
-			if err != nil {
-				return configPlan{}, err
-			}
-			p := configPlan{Area: "clock", Read: f.files(), Keep: []string{"/etc/localtime", "/etc/timezone"}}
-			var what []string
-			if b.Timezone != "" && b.Timezone != f.o.Timezone {
-				z := terminal.ShellQuote(b.Timezone)
-				p.Check = andThen(p.Check, "[ -f /usr/share/zoneinfo/"+z+" ] || { echo 'There is no time zone called '"+z+"; exit 1; }")
-				p.Apply = andThen(p.Apply, "{ timedatectl set-timezone "+z+" 2>/dev/null || { ln -sf /usr/share/zoneinfo/"+z+" /etc/localtime && echo "+z+" > /etc/timezone; }; }")
-				what = append(what, "time zone "+b.Timezone)
-			}
-			if b.NTP != nil && *b.NTP != f.o.NTP {
-				if !f.o.CanNTP {
-					return p, huma.Error422UnprocessableEntity("timedatectl can't turn time sync on or off here: no time sync service is installed")
-				}
-				p.Apply = andThen(p.Apply, "timedatectl set-ntp "+strconv.FormatBool(*b.NTP))
-				what = append(what, map[bool]string{true: "time sync on", false: "time sync off"}[*b.NTP])
-			}
-			if b.Servers != nil {
-				switch f.o.Service {
-				case "chrony":
-					path, text := chronyConf(files)
-					if path == "" {
-						return p, huma.Error422UnprocessableEntity("chrony's config file wasn't found")
-					}
-					if len(b.Servers) == 0 {
-						return p, fieldError("body.servers", "Give at least one time server", b.Servers)
-					}
-					if strings.Contains(text, "sourcedir "+chronySourceDir) {
-						// The servers go in Morche's own sources file; the
-						// others there and in chrony.conf go, so only these
-						// are asked.
-						p.Writes = append(p.Writes, configWrite{Path: chronyMorche, Text: sysconf.PrintChronySources(b.Servers)})
-						for _, src := range f.sources {
-							if src != chronyMorche {
-								p.Writes = append(p.Writes, configWrite{Path: src, Remove: true})
-							}
-						}
-						if len(sysconf.ParseChronyServers(text)) > 0 {
-							p.Writes = append(p.Writes, configWrite{Path: path, Text: sysconf.SetChronyServers(text, nil)})
-						}
-					} else {
-						p.Writes = append(p.Writes, configWrite{Path: path, Text: sysconf.SetChronyServers(text, b.Servers)})
-					}
-				case "timesyncd":
-					w := configWrite{Path: timesyncdDropIn, Text: sysconf.PrintTimesyncdDropIn(b.Servers)}
-					if len(b.Servers) == 0 {
-						w = configWrite{Path: timesyncdDropIn, Remove: true}
-					}
-					p.Writes = append(p.Writes, w)
-				default:
-					return p, huma.Error422UnprocessableEntity("Time servers can be set for chrony or systemd-timesyncd; this server runs neither")
-				}
-				p.Apply = andThen(p.Apply, timeServiceRestart(f.unit))
-				p.Undo = timeServiceRestart(f.unit)
-				what = append(what, "time servers "+strings.Join(b.Servers, ", "))
-			}
-			if len(what) == 0 {
-				return p, huma.Error422UnprocessableEntity("Nothing to change")
-			}
-			s := strings.Join(what, ", ")
-			p.Summary = strings.ToUpper(s[:1]) + s[1:]
-			return p, nil
-		})
-		if err != nil {
+		if err := h.setClock(ctx, in.ID, in.Body); err != nil {
 			return nil, err
 		}
 		o, err := h.clockOverview(ctx, in.ID)
@@ -478,4 +372,116 @@ func registerConfigClock(api huma.API, h *serverHandler) {
 		host := `[ -f /etc/hostname ] && hostname "$(cat /etc/hostname)"`
 		return configPlan{Read: clockFiles, Apply: andThen(timeServiceRestart(unit), host), Undo: andThen(timeServiceRestart(unit), host)}, nil
 	}
+}
+
+func (h *serverHandler) setHostname(ctx context.Context, id string, b HostnameBody) error {
+	if !sysconf.ValidHostname(b.Hostname) {
+		return fieldError("body.hostname", "Use letters, digits, hyphens and dots; no spaces", b.Hostname)
+	}
+	if strings.ContainsAny(b.PrettyHostname, "\n\r\x00'\"\\`$") {
+		return fieldError("body.pretty_hostname", "Keep it to plain text", b.PrettyHostname)
+	}
+	_, err := h.configChange(ctx, id, "", func(sh *rootShell) (configPlan, error) {
+		files, _, err := readConfigFiles(ctx, sh, hostnamePath, hostsPath)
+		if err != nil {
+			return configPlan{}, err
+		}
+		old, _ := sh.run(ctx, "hostname")
+		old = strings.TrimSpace(old)
+		q := terminal.ShellQuote(b.Hostname)
+		p := configPlan{
+			Area: "clock", Summary: "Rename to " + b.Hostname,
+			Read:   []string{hostnamePath, hostsPath},
+			Writes: []configWrite{{Path: hostnamePath, Text: b.Hostname + "\n"}},
+			Apply:  "hostname " + q + " && { ! command -v hostnamectl >/dev/null 2>&1 || hostnamectl set-hostname " + q + " 2>/dev/null || true; }",
+			Undo:   `hostname "$(cat /etc/hostname)"; command -v hostnamectl >/dev/null 2>&1 && hostnamectl set-hostname "$(cat /etc/hostname)" 2>/dev/null`,
+		}
+		if b.PrettyHostname != "" {
+			p.Apply += " && { hostnamectl set-hostname --pretty " + terminal.ShellQuote(b.PrettyHostname) + " 2>/dev/null || true; }"
+		}
+		if b.FixHosts {
+			hosts, _ := fileText(files, hostsPath)
+			p.Writes = append(p.Writes, configWrite{Path: hostsPath, Text: sysconf.SetHostname(hosts, old, b.Hostname)})
+		}
+		return p, nil
+	})
+	return err
+}
+
+func (h *serverHandler) setClock(ctx context.Context, id string, b ClockBody) error {
+	if b.Timezone != "" && !validTimezone(b.Timezone) {
+		return fieldError("body.timezone", "Not a time zone name", b.Timezone)
+	}
+	for i, s := range b.Servers {
+		if !sysconf.ValidServerName(s) {
+			return fieldError("body.servers["+itoa(i)+"]", "Give a host name or an IP address", s)
+		}
+	}
+	_, err := h.configChange(ctx, id, b.Revision, func(sh *rootShell) (configPlan, error) {
+		f, files, _, err := h.clockFacts(ctx, sh)
+		if err != nil {
+			return configPlan{}, err
+		}
+		p := configPlan{Area: "clock", Read: f.files(), Keep: []string{"/etc/localtime", "/etc/timezone"}}
+		var what []string
+		if b.Timezone != "" && b.Timezone != f.o.Timezone {
+			z := terminal.ShellQuote(b.Timezone)
+			p.Check = andThen(p.Check, "[ -f /usr/share/zoneinfo/"+z+" ] || { echo 'There is no time zone called '"+z+"; exit 1; }")
+			p.Apply = andThen(p.Apply, "{ timedatectl set-timezone "+z+" 2>/dev/null || { ln -sf /usr/share/zoneinfo/"+z+" /etc/localtime && echo "+z+" > /etc/timezone; }; }")
+			what = append(what, "time zone "+b.Timezone)
+		}
+		if b.NTP != nil && *b.NTP != f.o.NTP {
+			if !f.o.CanNTP {
+				return p, huma.Error422UnprocessableEntity("timedatectl can't turn time sync on or off here: no time sync service is installed")
+			}
+			p.Apply = andThen(p.Apply, "timedatectl set-ntp "+strconv.FormatBool(*b.NTP))
+			what = append(what, map[bool]string{true: "time sync on", false: "time sync off"}[*b.NTP])
+		}
+		if b.Servers != nil {
+			switch f.o.Service {
+			case "chrony":
+				path, text := chronyConf(files)
+				if path == "" {
+					return p, huma.Error422UnprocessableEntity("chrony's config file wasn't found")
+				}
+				if len(b.Servers) == 0 {
+					return p, fieldError("body.servers", "Give at least one time server", b.Servers)
+				}
+				if strings.Contains(text, "sourcedir "+chronySourceDir) {
+					// The servers go in Morche's own sources file; the
+					// others there and in chrony.conf go, so only these
+					// are asked.
+					p.Writes = append(p.Writes, configWrite{Path: chronyMorche, Text: sysconf.PrintChronySources(b.Servers)})
+					for _, src := range f.sources {
+						if src != chronyMorche {
+							p.Writes = append(p.Writes, configWrite{Path: src, Remove: true})
+						}
+					}
+					if len(sysconf.ParseChronyServers(text)) > 0 {
+						p.Writes = append(p.Writes, configWrite{Path: path, Text: sysconf.SetChronyServers(text, nil)})
+					}
+				} else {
+					p.Writes = append(p.Writes, configWrite{Path: path, Text: sysconf.SetChronyServers(text, b.Servers)})
+				}
+			case "timesyncd":
+				w := configWrite{Path: timesyncdDropIn, Text: sysconf.PrintTimesyncdDropIn(b.Servers)}
+				if len(b.Servers) == 0 {
+					w = configWrite{Path: timesyncdDropIn, Remove: true}
+				}
+				p.Writes = append(p.Writes, w)
+			default:
+				return p, huma.Error422UnprocessableEntity("Time servers can be set for chrony or systemd-timesyncd; this server runs neither")
+			}
+			p.Apply = andThen(p.Apply, timeServiceRestart(f.unit))
+			p.Undo = timeServiceRestart(f.unit)
+			what = append(what, "time servers "+strings.Join(b.Servers, ", "))
+		}
+		if len(what) == 0 {
+			return p, huma.Error422UnprocessableEntity("Nothing to change")
+		}
+		s := strings.Join(what, ", ")
+		p.Summary = strings.ToUpper(s[:1]) + s[1:]
+		return p, nil
+	})
+	return err
 }

@@ -1224,6 +1224,35 @@ func (h *serverHandler) fwApply(ctx context.Context, id string, sh *rootShell, s
 	return nil
 }
 
+// stillReachable is reachable, or with signIn a brand-new connection that
+// signs in: any failure counts, a refused login most of all.
+func (h *serverHandler) stillReachable(ctx context.Context, id string, signIn bool) bool {
+	if !signIn {
+		return h.reachable(ctx, id)
+	}
+	s, err := h.get(ctx, id)
+	if err != nil {
+		return true
+	}
+	t, err := h.target(s)
+	if err != nil {
+		return true
+	}
+	// sshd re-executes itself on a reload, so the port can be shut for a
+	// moment: try a few times before calling it locked out.
+	for try := 0; ; try++ {
+		client, _, err := sshprobe.Dial(ctx, t)
+		if err == nil {
+			client.Close()
+			return true
+		}
+		if try == 4 || ctx.Err() != nil {
+			return false
+		}
+		time.Sleep(2 * time.Second)
+	}
+}
+
 // reachable tries a brand-new connection: the ones already open survive most
 // rules through connection tracking, so they prove nothing.
 func (h *serverHandler) reachable(ctx context.Context, id string) bool {

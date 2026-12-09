@@ -456,8 +456,10 @@ func (r *Runner) finish(e *entry, result any, err error) {
 		e.progress.Done = e.progress.Total
 	}
 	e.progress.Phase, e.progress.Current, e.progress.Rate, e.progress.Locked = "", "", 0, false
+	// A failed job keeps a result its handler returned with the error (which
+	// steps of several went through); most return none then.
 	var res []byte
-	if err == nil && result != nil {
+	if result != nil {
 		var merr error
 		if res, merr = json.Marshal(result); merr != nil {
 			slog.Error("job result", "id", e.job.ID, "error", merr)

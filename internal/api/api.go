@@ -136,6 +136,7 @@ func build(cfg *config.Config, db *pgxpool.Pool, rdb *cache.Cache, box *secrets.
 	registerFirewall(api, servers)
 	registerUsers(api, servers)
 	registerConfigHistory(api, servers)
+	registerServerSetup(api, servers)
 	registerConfigHosts(api, servers)
 	registerConfigDns(api, servers)
 	registerConfigClock(api, servers)
