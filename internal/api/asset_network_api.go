@@ -88,6 +88,7 @@ type NetworkDiscoverySetup struct {
 	Scans       []NetworkScan       `json:"scans"`
 	Credentials []SNMPCredential    `json:"credentials"`
 	Controllers []NetworkController `json:"controllers"`
+	Alerts      NetworkAlerts       `json:"alerts"`
 }
 
 // NetworkScanner is what a server can do as a scanner.
@@ -102,6 +103,11 @@ type NetworkScanner struct {
 
 func (h *assetHandler) setup(ctx context.Context, ws uuid.UUID) (NetworkDiscoverySetup, error) {
 	out := NetworkDiscoverySetup{Scans: []NetworkScan{}, Credentials: []SNMPCredential{}, Controllers: []NetworkController{}}
+	if st, err := h.settings(ctx, ws); err == nil {
+		out.Alerts = networkAlertsOf(st)
+	} else {
+		return out, err
+	}
 	scans, err := h.q.ListNetworkScans(ctx, ws)
 	if err != nil {
 		return out, err
@@ -289,6 +295,7 @@ func networkToolsScript(f hostFacts) (string, error) {
 
 func registerAssetNetwork(api huma.API, h *assetHandler) {
 	tags := []string{"Assets"}
+	registerNetworkAlerts(api, h)
 	type scanPath struct {
 		WorkspacePath
 		Scan string `path:"scan" format:"uuid"`

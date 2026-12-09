@@ -178,6 +178,7 @@ var policies = map[string]policy{
 	"test-network-controller":      onWorkspace(auth.Owner),
 	"get-network-scanner":          onServer(auth.Operator),
 	"install-network-tools":        onServer(auth.Engineer),
+	"set-network-alerts":           onWorkspace(auth.Owner),
 	"get-asset":                    onAsset(auth.Viewer),
 	"update-asset":                 onAsset(auth.Engineer),
 	"delete-asset":                 onAsset(auth.Engineer),

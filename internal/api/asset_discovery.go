@@ -408,7 +408,7 @@ func (h *assetHandler) runDiscovery(ctx context.Context, t *jobs.Task) (any, err
 	before := len(found)
 	found = mergeFindings(found)
 	res := AssetDiscoveryResult{Found: len(found), Merged: before - len(found), Problems: problems}
-	changed, err := h.saveFindings(ctx, ws, found)
+	changed, fresh, err := h.saveFindings(ctx, ws, found)
 	if err != nil {
 		return nil, err
 	}
@@ -437,6 +437,10 @@ func (h *assetHandler) runDiscovery(ctx context.Context, t *jobs.Task) (any, err
 	if res.Ignored, res.Listed, err = h.applyDiscoveryRules(ctx, ws, nil); err != nil {
 		problems = append(problems, "Discovery rules: "+err.Error())
 		res.Problems = problems
+	}
+	// New devices on the network, once the rules had their say.
+	if slices.Contains(answered, "network") {
+		h.announceDevices(ctx, t, ws, settings, fresh)
 	}
 
 	// How each source went, for the Sources settings.

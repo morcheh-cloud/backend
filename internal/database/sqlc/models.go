@@ -380,16 +380,19 @@ type AssetRelation struct {
 }
 
 type AssetSetting struct {
-	WorkspaceID     uuid.UUID   `json:"workspace_id"`
-	AutoDiscover    bool        `json:"auto_discover"`
-	DiscoverHours   int32       `json:"discover_hours"`
-	RemindDays      []int32     `json:"remind_days"`
-	ChannelIds      []uuid.UUID `json:"channel_ids"`
-	NotifyOwners    bool        `json:"notify_owners"`
-	LastDiscoveryAt *time.Time  `json:"last_discovery_at"`
-	UpdatedAt       time.Time   `json:"updated_at"`
-	Sources         []byte      `json:"sources"`
-	SourceState     []byte      `json:"source_state"`
+	WorkspaceID           uuid.UUID   `json:"workspace_id"`
+	AutoDiscover          bool        `json:"auto_discover"`
+	DiscoverHours         int32       `json:"discover_hours"`
+	RemindDays            []int32     `json:"remind_days"`
+	ChannelIds            []uuid.UUID `json:"channel_ids"`
+	NotifyOwners          bool        `json:"notify_owners"`
+	LastDiscoveryAt       *time.Time  `json:"last_discovery_at"`
+	UpdatedAt             time.Time   `json:"updated_at"`
+	Sources               []byte      `json:"sources"`
+	SourceState           []byte      `json:"source_state"`
+	DeviceAlerts          string      `json:"device_alerts"`
+	DeviceAlertChannelIds []uuid.UUID `json:"device_alert_channel_ids"`
+	DevicesBaselined      bool        `json:"devices_baselined"`
 }
 
 type AssetSource struct {

@@ -78,3 +78,13 @@ UPDATE network_controllers SET last_run_at = now(), last_ok = @ok, last_problem 
 -- network map draws them).
 UPDATE asset_discoveries SET state = 'accepted', handled_by = 'Morche', handled_at = now(), rule_id = NULL
 WHERE workspace_id = @workspace_id AND key = ANY (@keys::text[]) AND state = 'new';
+
+-- name: SetNetworkAlerts :exec
+INSERT INTO asset_settings (workspace_id, device_alerts, device_alert_channel_ids)
+VALUES (@workspace_id, @device_alerts, @channel_ids)
+ON CONFLICT (workspace_id) DO UPDATE SET device_alerts = EXCLUDED.device_alerts,
+    device_alert_channel_ids = EXCLUDED.device_alert_channel_ids, updated_at = now();
+
+-- name: BaselineNetworkDevices :exec
+INSERT INTO asset_settings (workspace_id, devices_baselined) VALUES (@workspace_id, true)
+ON CONFLICT (workspace_id) DO UPDATE SET devices_baselined = true;

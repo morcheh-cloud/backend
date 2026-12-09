@@ -29,6 +29,16 @@ func (q *Queries) AcceptManagedDiscoveries(ctx context.Context, arg AcceptManage
 	return err
 }
 
+const baselineNetworkDevices = `-- name: BaselineNetworkDevices :exec
+INSERT INTO asset_settings (workspace_id, devices_baselined) VALUES ($1, true)
+ON CONFLICT (workspace_id) DO UPDATE SET devices_baselined = true
+`
+
+func (q *Queries) BaselineNetworkDevices(ctx context.Context, workspaceID uuid.UUID) error {
+	_, err := q.db.Exec(ctx, baselineNetworkDevices, workspaceID)
+	return err
+}
+
 const createNetworkController = `-- name: CreateNetworkController :one
 INSERT INTO network_controllers (workspace_id, name, kind, url, username, password_enc, site, via_server_id, allow_internal, verify_tls, enabled)
 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
@@ -464,6 +474,24 @@ func (q *Queries) ListSNMPCredentials(ctx context.Context, workspaceID uuid.UUID
 		return nil, err
 	}
 	return items, nil
+}
+
+const setNetworkAlerts = `-- name: SetNetworkAlerts :exec
+INSERT INTO asset_settings (workspace_id, device_alerts, device_alert_channel_ids)
+VALUES ($1, $2, $3)
+ON CONFLICT (workspace_id) DO UPDATE SET device_alerts = EXCLUDED.device_alerts,
+    device_alert_channel_ids = EXCLUDED.device_alert_channel_ids, updated_at = now()
+`
+
+type SetNetworkAlertsParams struct {
+	WorkspaceID  uuid.UUID   `json:"workspace_id"`
+	DeviceAlerts string      `json:"device_alerts"`
+	ChannelIds   []uuid.UUID `json:"channel_ids"`
+}
+
+func (q *Queries) SetNetworkAlerts(ctx context.Context, arg SetNetworkAlertsParams) error {
+	_, err := q.db.Exec(ctx, setNetworkAlerts, arg.WorkspaceID, arg.DeviceAlerts, arg.ChannelIds)
+	return err
 }
 
 const setNetworkControllerResult = `-- name: SetNetworkControllerResult :exec

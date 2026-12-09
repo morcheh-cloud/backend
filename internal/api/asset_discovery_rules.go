@@ -335,11 +335,13 @@ func asJSONMap(v map[string]any) map[string]any {
 // group takes over the stored row of any of its keys (a handled one first,
 // so a decision stays), the other new rows of the group are folded away.
 // It returns how many findings changed.
-func (h *assetHandler) saveFindings(ctx context.Context, ws uuid.UUID, found []discoveryFinding) (int, error) {
+// It also returns the network devices seen for the first time.
+func (h *assetHandler) saveFindings(ctx context.Context, ws uuid.UUID, found []discoveryFinding) (int, []uuid.UUID, error) {
 	stored, err := h.q.ListAssetDiscoveries(ctx, ws)
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
+	var fresh []uuid.UUID
 	byKey := map[string]int{}
 	for i, r := range stored {
 		byKey[r.Key] = i
@@ -429,19 +431,23 @@ func (h *assetHandler) saveFindings(ctx context.Context, ws uuid.UUID, found []d
 		}
 		data, _ := json.Marshal(next)
 		changes, _ := json.Marshal(history)
-		if _, err := h.q.UpsertAssetDiscovery(ctx, sqlc.UpsertAssetDiscoveryParams{
+		row, err := h.q.UpsertAssetDiscovery(ctx, sqlc.UpsertAssetDiscoveryParams{
 			WorkspaceID: ws, Key: primary, Kind: f.kind, Title: f.title, Detail: f.detail, Source: f.source,
 			ServerID: f.server, Data: data, AlsoKeys: also, Changes: changes, ChangedAt: changedAt,
-		}); err != nil {
-			return changed, err
+		})
+		if err != nil {
+			return changed, fresh, err
+		}
+		if row.Inserted && f.kind == "network_device" {
+			fresh = append(fresh, row.ID)
 		}
 	}
 	if len(drop) > 0 {
 		if err := h.q.DeleteAssetDiscoveries(ctx, sqlc.DeleteAssetDiscoveriesParams{WorkspaceID: ws, Ids: drop}); err != nil {
-			return changed, err
+			return changed, fresh, err
 		}
 	}
-	return changed, nil
+	return changed, fresh, nil
 }
 
 // ---- Rules ----

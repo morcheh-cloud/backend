@@ -918,7 +918,7 @@ func (q *Queries) GetAssetRelation(ctx context.Context, arg GetAssetRelationPara
 
 const getAssetSettings = `-- name: GetAssetSettings :one
 
-SELECT workspace_id, auto_discover, discover_hours, remind_days, channel_ids, notify_owners, last_discovery_at, updated_at, sources, source_state FROM asset_settings WHERE workspace_id = $1
+SELECT workspace_id, auto_discover, discover_hours, remind_days, channel_ids, notify_owners, last_discovery_at, updated_at, sources, source_state, device_alerts, device_alert_channel_ids, devices_baselined FROM asset_settings WHERE workspace_id = $1
 `
 
 // ---- Settings ----
@@ -936,6 +936,9 @@ func (q *Queries) GetAssetSettings(ctx context.Context, workspaceID uuid.UUID) (
 		&i.UpdatedAt,
 		&i.Sources,
 		&i.SourceState,
+		&i.DeviceAlerts,
+		&i.DeviceAlertChannelIds,
+		&i.DevicesBaselined,
 	)
 	return i, err
 }
@@ -1932,7 +1935,7 @@ ON CONFLICT (workspace_id, key) DO UPDATE SET
     server_id = EXCLUDED.server_id, data = EXCLUDED.data, also_keys = EXCLUDED.also_keys,
     changes = EXCLUDED.changes, changed_at = coalesce(EXCLUDED.changed_at, asset_discoveries.changed_at),
     last_seen = now(), gone = false
-RETURNING id, state, asset_id
+RETURNING id, state, asset_id, (xmax = 0)::boolean AS inserted
 `
 
 type UpsertAssetDiscoveryParams struct {
@@ -1950,9 +1953,10 @@ type UpsertAssetDiscoveryParams struct {
 }
 
 type UpsertAssetDiscoveryRow struct {
-	ID      uuid.UUID  `json:"id"`
-	State   string     `json:"state"`
-	AssetID *uuid.UUID `json:"asset_id"`
+	ID       uuid.UUID  `json:"id"`
+	State    string     `json:"state"`
+	AssetID  *uuid.UUID `json:"asset_id"`
+	Inserted bool       `json:"inserted"`
 }
 
 func (q *Queries) UpsertAssetDiscovery(ctx context.Context, arg UpsertAssetDiscoveryParams) (UpsertAssetDiscoveryRow, error) {
@@ -1970,7 +1974,12 @@ func (q *Queries) UpsertAssetDiscovery(ctx context.Context, arg UpsertAssetDisco
 		arg.ChangedAt,
 	)
 	var i UpsertAssetDiscoveryRow
-	err := row.Scan(&i.ID, &i.State, &i.AssetID)
+	err := row.Scan(
+		&i.ID,
+		&i.State,
+		&i.AssetID,
+		&i.Inserted,
+	)
 	return i, err
 }
 
@@ -2036,7 +2045,7 @@ ON CONFLICT (workspace_id) DO UPDATE SET
     auto_discover = EXCLUDED.auto_discover, discover_hours = EXCLUDED.discover_hours,
     remind_days = EXCLUDED.remind_days, channel_ids = EXCLUDED.channel_ids,
     notify_owners = EXCLUDED.notify_owners, updated_at = now()
-RETURNING workspace_id, auto_discover, discover_hours, remind_days, channel_ids, notify_owners, last_discovery_at, updated_at, sources, source_state
+RETURNING workspace_id, auto_discover, discover_hours, remind_days, channel_ids, notify_owners, last_discovery_at, updated_at, sources, source_state, device_alerts, device_alert_channel_ids, devices_baselined
 `
 
 type UpsertAssetSettingsParams struct {
@@ -2069,6 +2078,9 @@ func (q *Queries) UpsertAssetSettings(ctx context.Context, arg UpsertAssetSettin
 		&i.UpdatedAt,
 		&i.Sources,
 		&i.SourceState,
+		&i.DeviceAlerts,
+		&i.DeviceAlertChannelIds,
+		&i.DevicesBaselined,
 	)
 	return i, err
 }

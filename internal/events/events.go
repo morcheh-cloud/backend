@@ -51,7 +51,7 @@ type Event struct {
 
 // Subject is what the event is about.
 type Subject struct {
-	Kind string `json:"kind" doc:"server, monitor, database, cluster, cronjob, project, alert-rule, automation or webhook"`
+	Kind string `json:"kind" doc:"server, monitor, database, cluster, cronjob, project, alert-rule, automation, webhook or device"`
 	// ID is the subject's id: a UUID for most, "<server id>/<name>" for a
 	// compose project.
 	ID   string `json:"id"`
@@ -69,6 +69,7 @@ const (
 	SubjectAlertRule  = "alert-rule"
 	SubjectAutomation = "automation"
 	SubjectWebhook    = "webhook"
+	SubjectDevice     = "device"
 )
 
 // Severities.

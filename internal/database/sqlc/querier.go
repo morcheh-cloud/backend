@@ -54,6 +54,7 @@ type Querier interface {
 	BackupChain(ctx context.Context, id uuid.UUID) ([]DatabaseBackup, error)
 	// What builds on a backup, directly or not, newest first.
 	BackupDependents(ctx context.Context, parentID *uuid.UUID) ([]uuid.UUID, error)
+	BaselineNetworkDevices(ctx context.Context, workspaceID uuid.UUID) error
 	// A run starts installing an app on a server: a new row, or the old one again.
 	BeginSoftwareInstall(ctx context.Context, arg BeginSoftwareInstallParams) (SoftwareInstall, error)
 	CancelQueuedJob(ctx context.Context, id uuid.UUID) (int64, error)
@@ -1051,6 +1052,7 @@ type Querier interface {
 	// Resuming starts over: pending until the next check says otherwise.
 	SetMonitorPaused(ctx context.Context, arg SetMonitorPausedParams) (Monitor, error)
 	SetMonitorTunnel(ctx context.Context, arg SetMonitorTunnelParams) error
+	SetNetworkAlerts(ctx context.Context, arg SetNetworkAlertsParams) error
 	SetNetworkControllerResult(ctx context.Context, arg SetNetworkControllerResultParams) error
 	SetNetworkScanResult(ctx context.Context, arg SetNetworkScanResultParams) error
 	SetPVEClusterFavorite(ctx context.Context, arg SetPVEClusterFavoriteParams) (PveCluster, error)

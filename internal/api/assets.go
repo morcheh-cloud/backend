@@ -847,7 +847,8 @@ func toAssetSettings(s sqlc.AssetSetting) AssetSettings {
 func (h *assetHandler) settings(ctx context.Context, ws uuid.UUID) (sqlc.AssetSetting, error) {
 	s, err := h.q.GetAssetSettings(ctx, ws)
 	if isNotFound(err) {
-		return sqlc.AssetSetting{WorkspaceID: ws, AutoDiscover: true, DiscoverHours: 24, RemindDays: []int32{30, 7, 1}, ChannelIds: []uuid.UUID{}, NotifyOwners: true}, nil
+		return sqlc.AssetSetting{WorkspaceID: ws, AutoDiscover: true, DiscoverHours: 24, RemindDays: []int32{30, 7, 1}, ChannelIds: []uuid.UUID{}, NotifyOwners: true,
+			DeviceAlerts: "all", DeviceAlertChannelIds: []uuid.UUID{}}, nil
 	}
 	return s, err
 }

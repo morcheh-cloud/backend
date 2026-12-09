@@ -24,6 +24,7 @@ const (
 	DeploySucceeded  = "deploy.succeeded"
 	AutomationFailed = "automation.failed"
 	WebhookReceived  = "webhook.received"
+	NetworkDeviceNew = "network.device_new"
 	TestPing         = "test.ping"
 )
 
@@ -172,6 +173,15 @@ var Catalog = []Type{
 		Sample: sample(DeploySucceeded, Info, "shop deployed on web-1", "", "",
 			Subject{Kind: SubjectProject, ID: sampleServer.String() + "/shop", Name: "shop"}, true,
 			map[string]any{"project": "shop", "action": "git", "job_id": "00000000-0000-4000-8000-000000000009", "commit": "3f2a9c1"}),
+	},
+	{
+		Name: NetworkDeviceNew, Group: "Network", Label: "New device on the network",
+		Description: "Asset discovery saw a device on the network for the first time (not one of Morche's servers, not ignored by a discovery rule). The first read of a workspace's network is taken as what's normal and publishes nothing.",
+		Severity:    Warning, SubjectKind: SubjectDevice,
+		Sample: sample(NetworkDeviceNew, Warning, "New device on the network: 192.168.1.57", "Phone or tablet · Apple · on port Gi0/7 of sw-core", "",
+			Subject{Kind: SubjectDevice, ID: "net:3c:22:fb:00:00:05", Name: "192.168.1.57"}, false,
+			map[string]any{"finding_id": "00000000-0000-4000-8000-00000000000d", "ips": []string{"192.168.1.57"}, "mac": "3c:22:fb:00:00:05",
+				"vendor": "Apple", "type": "mobile", "type_label": "Phone or tablet", "attached": "port Gi0/7 of sw-core", "known": true}),
 	},
 	{
 		Name: AutomationFailed, Group: "Automations", Label: "Automation failed",

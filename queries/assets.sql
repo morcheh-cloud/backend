@@ -254,7 +254,7 @@ ON CONFLICT (workspace_id, key) DO UPDATE SET
     server_id = EXCLUDED.server_id, data = EXCLUDED.data, also_keys = EXCLUDED.also_keys,
     changes = EXCLUDED.changes, changed_at = coalesce(EXCLUDED.changed_at, asset_discoveries.changed_at),
     last_seen = now(), gone = false
-RETURNING id, state, asset_id;
+RETURNING id, state, asset_id, (xmax = 0)::boolean AS inserted;
 
 -- name: DeleteAssetDiscoveries :exec
 -- Rows merged into another one.
