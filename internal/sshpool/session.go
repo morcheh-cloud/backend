@@ -86,6 +86,13 @@ func (c *Conn) Session(ctx context.Context) (*Session, error) {
 	return &Session{Session: s, ctx: ctx, conn: c}, nil
 }
 
+// Session opens a logged session on a client that isn't one of the pool's:
+// a one-off sign-in (the machine Morche runs on, signed in once with a
+// password). id is the server the command is logged under.
+func (p *Pool) Session(ctx context.Context, id string, client *ssh.Client) (*Session, error) {
+	return (&Conn{Client: client, pool: p, id: id}).Session(ctx)
+}
+
 // Run runs cmd and logs it with how it ended.
 func (s *Session) Run(cmd string) error {
 	if err := s.Start(cmd); err != nil {

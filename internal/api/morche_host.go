@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -373,36 +374,24 @@ func (h *morcheHostHandler) putKey(ctx context.Context, s sqlc.Server, client *s
 		}
 	}
 
-	var end func(error)
-	if sink := h.s.pool.Log; sink != nil {
-		if hd := sink.Begin(ctx, cmdlog.Command{
-			ServerID: s.ID.String(), Origin: cmdlog.Of(ctx),
-			Text: "Add Morche's key to " + user + "'s authorized_keys", AsRoot: asRoot, Started: time.Now(),
-		}); hd != nil {
-			end = func(err error) {
-				r := cmdlog.Result{}
-				if err != nil {
-					r.Code, r.Error = 1, err.Error()
-				}
-				hd.End(r)
-			}
-		}
+	// The same command log as every other command, with sudo's password
+	// (on stdin) never in it.
+	logged := keyScript("~"+user, s.SetupPublicKey)
+	if user == b.Username {
+		logged = keyScript("~", s.SetupPublicKey)
 	}
-
-	sess, err := client.NewSession()
+	sess, err := h.s.pool.Session(ctx, s.ID.String(), client)
 	if err == nil {
 		defer sess.Close()
+		sess.Script, sess.AsRoot, sess.Secrets = logged, asRoot, []string{b.Password}
 		if stdin != "" {
 			sess.Stdin = strings.NewReader(stdin)
 		}
-		var out []byte
-		out, err = sess.CombinedOutput(cmd)
-		if err != nil {
-			err = fmt.Errorf("%s", strings.TrimSpace(cmdlog.Redact(string(out), b.Password)))
+		var out bytes.Buffer
+		sess.Stdout, sess.Stderr = &out, &out
+		if err = sess.Run(cmd); err != nil {
+			err = fmt.Errorf("%s", strings.TrimSpace(cmdlog.Redact(out.String(), b.Password)))
 		}
-	}
-	if end != nil {
-		end(err)
 	}
 	if err == nil {
 		return nil
