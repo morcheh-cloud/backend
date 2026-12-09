@@ -292,7 +292,7 @@ func (q *Queries) GetSNMPCredential(ctx context.Context, arg GetSNMPCredentialPa
 
 const listNetworkControllers = `-- name: ListNetworkControllers :many
 SELECT c.id, c.workspace_id, c.name, c.kind, c.url, c.username, c.password_enc, c.site, c.via_server_id, c.allow_internal, c.verify_tls, c.enabled, c.last_run_at, c.last_ok, c.last_problem, c.last_summary, c.created_at, c.updated_at, coalesce(s.name, '')::text AS via_server_name
-FROM network_controllers c LEFT JOIN servers s ON s.id = c.via_server_id
+FROM network_controllers c LEFT JOIN servers s ON s.id = c.via_server_id AND s.workspace_id = c.workspace_id
 WHERE c.workspace_id = $1 ORDER BY c.created_at
 `
 
@@ -361,7 +361,7 @@ func (q *Queries) ListNetworkControllers(ctx context.Context, workspaceID uuid.U
 const listNetworkScans = `-- name: ListNetworkScans :many
 
 SELECT n.id, n.workspace_id, n.name, n.enabled, n.server_id, n.cidrs, n.intensity, n.fingerprint, n.broadcast, n.snmp, n.last_run_at, n.last_ok, n.last_problem, n.last_found, n.created_at, n.updated_at, coalesce(s.name, '')::text AS server_name, coalesce(s.status, '')::text AS server_status
-FROM network_scans n LEFT JOIN servers s ON s.id = n.server_id
+FROM network_scans n LEFT JOIN servers s ON s.id = n.server_id AND s.workspace_id = n.workspace_id
 WHERE n.workspace_id = $1 ORDER BY n.created_at
 `
 

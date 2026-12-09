@@ -196,7 +196,30 @@ func (h *assetHandler) sealOr(plain string, keep []byte) []byte {
 	return h.box.Seal(plain)
 }
 
-func (h *assetHandler) checkController(ctx context.Context, b *NetworkController, wasAllowed bool) (*uuid.UUID, error) {
+// sameOrigin: two controller addresses reach the same place (scheme, host
+// and port). An admin's allowance and a saved password stay with the place
+// they were given for.
+func sameOrigin(a, b string) bool {
+	ua, err1 := url.Parse(a)
+	ub, err2 := url.Parse(b)
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	port := func(u *url.URL) string {
+		if p := u.Port(); p != "" {
+			return p
+		}
+		if u.Scheme == "http" {
+			return "80"
+		}
+		return "443"
+	}
+	return strings.EqualFold(ua.Scheme, ub.Scheme) && strings.EqualFold(ua.Hostname(), ub.Hostname()) && port(ua) == port(ub)
+}
+
+// checkController validates a controller. wasAllowed = an admin already
+// allowed a private address for this very origin (the saved one).
+func (h *assetHandler) checkController(ctx context.Context, ws uuid.UUID, b *NetworkController, wasAllowed bool) (*uuid.UUID, error) {
 	b.Name, b.URL = strings.TrimSpace(b.Name), strings.TrimRight(strings.TrimSpace(b.URL), "/")
 	if !strings.Contains(b.URL, "://") {
 		b.URL = "https://" + b.URL
@@ -210,6 +233,9 @@ func (h *assetHandler) checkController(ctx context.Context, b *NetworkController
 		id, err := uuid.Parse(b.ViaServerID)
 		if err != nil {
 			return nil, fieldError("body.via_server_id", "Pick a server", b.ViaServerID)
+		}
+		if s, err := h.q.GetServer(ctx, id); err != nil || s.WorkspaceID != ws {
+			return nil, fieldError("body.via_server_id", "Pick a server of this workspace", b.ViaServerID)
 		}
 		if p := principalOf(ctx); p != nil {
 			level, err := h.authz.serverLevel(ctx, p.Access, id)
@@ -226,6 +252,15 @@ func (h *assetHandler) checkController(ctx context.Context, b *NetworkController
 		}
 	}
 	return via, nil
+}
+
+// normalURL is the address as checkController stores it.
+func normalURL(raw string) string {
+	u := strings.TrimRight(strings.TrimSpace(raw), "/")
+	if !strings.Contains(u, "://") {
+		u = "https://" + u
+	}
+	return u
 }
 
 const networkToolsKind = "network-tools-install"
@@ -452,7 +487,7 @@ func registerAssetNetwork(api huma.API, h *assetHandler) {
 	}) (*struct{ Body NetworkDiscoverySetup }, error) {
 		ws := uuid.MustParse(in.ID)
 		b := in.Body
-		via, err := h.checkController(ctx, &b, false)
+		via, err := h.checkController(ctx, ws, &b, false)
 		if err != nil {
 			return nil, err
 		}
@@ -483,13 +518,22 @@ func registerAssetNetwork(api huma.API, h *assetHandler) {
 			return nil, internalError(err)
 		}
 		b := in.Body
-		// An admin's earlier allowance stays when the form leaves it on.
-		via, err := h.checkController(ctx, &b, old.AllowInternal)
+		// An admin's earlier allowance, and the saved password, stay only
+		// while the controller is still the same kind at the same place.
+		same := sameOrigin(old.Url, normalURL(b.URL)) && old.Kind == b.Kind
+		via, err := h.checkController(ctx, ws, &b, old.AllowInternal && same)
 		if err != nil {
 			return nil, err
 		}
+		keep := old.PasswordEnc
+		if !same {
+			keep = nil
+			if b.Password == "" {
+				return nil, fieldError("body.password", "The address changed: enter the password again", nil)
+			}
+		}
 		if _, err := h.q.UpdateNetworkController(ctx, sqlc.UpdateNetworkControllerParams{WorkspaceID: ws, ID: old.ID, Name: b.Name,
-			Kind: b.Kind, Url: b.URL, Username: b.Username, PasswordEnc: h.sealOr(b.Password, old.PasswordEnc), Site: b.Site,
+			Kind: b.Kind, Url: b.URL, Username: b.Username, PasswordEnc: h.sealOr(b.Password, keep), Site: b.Site,
 			ViaServerID: via, AllowInternal: b.AllowInternal, VerifyTls: b.VerifyTLS, Enabled: b.Enabled}); err != nil {
 			return nil, internalError(err)
 		}
@@ -527,16 +571,23 @@ func registerAssetNetwork(api huma.API, h *assetHandler) {
 	}, error) {
 		ws := uuid.MustParse(in.ID)
 		b := in.Body.NetworkController
-		via, err := h.checkController(ctx, &b, false)
+		// A saved controller lends its password and an admin's allowance
+		// only to the same kind at the same place: never to another address.
+		var saved *sqlc.NetworkController
+		if in.Body.SavedID != "" {
+			if id, err := uuid.Parse(in.Body.SavedID); err == nil {
+				if old, err := h.q.GetNetworkController(ctx, sqlc.GetNetworkControllerParams{WorkspaceID: ws, ID: id}); err == nil &&
+					old.Kind == b.Kind && sameOrigin(old.Url, normalURL(b.URL)) {
+					saved = &old
+				}
+			}
+		}
+		via, err := h.checkController(ctx, ws, &b, saved != nil && saved.AllowInternal)
 		if err != nil {
 			return nil, err
 		}
-		if b.Password == "" && in.Body.SavedID != "" {
-			if id, err := uuid.Parse(in.Body.SavedID); err == nil {
-				if old, err := h.q.GetNetworkController(ctx, sqlc.GetNetworkControllerParams{WorkspaceID: ws, ID: id}); err == nil {
-					b.Password = h.open(old.PasswordEnc)
-				}
-			}
+		if b.Password == "" && saved != nil {
+			b.Password = h.open(saved.PasswordEnc)
 		}
 		c := controllerConf{Controller: netscan.Controller{Kind: b.Kind, Name: b.Name, URL: b.URL, Username: b.Username,
 			Password: b.Password, Site: b.Site}, via: via, allowInternal: b.AllowInternal, verifyTLS: b.VerifyTLS}

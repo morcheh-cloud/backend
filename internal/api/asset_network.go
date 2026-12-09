@@ -154,6 +154,12 @@ func (h *assetHandler) discoverNetwork(ctx context.Context, t *jobs.Task, ws uui
 		if !c.Enabled {
 			continue
 		}
+		if c.ViaServerID != nil && c.ViaServerName == "" {
+			// Its server left the workspace: never go through another
+			// workspace's server.
+			r.fail(c.Name + ": the server it was reached through isn't in this workspace any more")
+			continue
+		}
 		t.Update(func(pr *jobs.Progress) { pr.Phase = "Reading " + c.Name })
 		res, err := h.readController(ctx, controllerOf(rowController(c), h))
 		out := sqlc.SetNetworkControllerResultParams{ID: c.ID, Ok: err == nil, Summary: res.Summary}
@@ -250,6 +256,9 @@ func deviceFinding(d *netscan.Device, byAddr map[string]sqlc.DiscoveryServersRow
 // scanRange scans one range from its server. It returns how many hosts were
 // up; an error is a step that couldn't run at all.
 func (h *assetHandler) scanRange(ctx context.Context, t *jobs.Task, r *networkRun, sc sqlc.ListNetworkScansRow, creds []sqlc.SnmpCredential) (int, error) {
+	if sc.ServerName == "" {
+		return 0, fmt.Errorf("its server isn't in this workspace any more")
+	}
 	if sc.ServerStatus != "online" {
 		return 0, fmt.Errorf("its server %s isn't online", sc.ServerName)
 	}

@@ -2,7 +2,7 @@
 
 -- name: ListNetworkScans :many
 SELECT n.*, coalesce(s.name, '')::text AS server_name, coalesce(s.status, '')::text AS server_status
-FROM network_scans n LEFT JOIN servers s ON s.id = n.server_id
+FROM network_scans n LEFT JOIN servers s ON s.id = n.server_id AND s.workspace_id = n.workspace_id
 WHERE n.workspace_id = @workspace_id ORDER BY n.created_at;
 
 -- name: GetNetworkScan :one
@@ -50,7 +50,7 @@ UPDATE snmp_credentials SET last_used_at = now(), last_answered = @answered WHER
 
 -- name: ListNetworkControllers :many
 SELECT c.*, coalesce(s.name, '')::text AS via_server_name
-FROM network_controllers c LEFT JOIN servers s ON s.id = c.via_server_id
+FROM network_controllers c LEFT JOIN servers s ON s.id = c.via_server_id AND s.workspace_id = c.workspace_id
 WHERE c.workspace_id = @workspace_id ORDER BY c.created_at;
 
 -- name: GetNetworkController :one
