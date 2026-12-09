@@ -681,7 +681,7 @@ func (q *Queries) GetSessionUser(ctx context.Context, id uuid.UUID) (GetSessionU
 
 const getSettings = `-- name: GetSettings :one
 
-SELECT id, registration_open, updated_at, ip_allowlist_enabled, ip_allowlist, sign_in_channels, alert_new_address, alert_failed_sign_ins, morche_host_added_at, require_two_factor FROM app_settings WHERE id
+SELECT id, registration_open, updated_at, ip_allowlist_enabled, ip_allowlist, sign_in_channels, alert_new_address, alert_failed_sign_ins, morche_host_added_at, require_two_factor, alert_recovery_code FROM app_settings WHERE id
 `
 
 // ---- Settings ----
@@ -699,6 +699,7 @@ func (q *Queries) GetSettings(ctx context.Context) (AppSetting, error) {
 		&i.AlertFailedSignIns,
 		&i.MorcheHostAddedAt,
 		&i.RequireTwoFactor,
+		&i.AlertRecoveryCode,
 	)
 	return i, err
 }
@@ -1522,7 +1523,7 @@ func (q *Queries) PutWorkspaceLogo(ctx context.Context, arg PutWorkspaceLogoPara
 }
 
 const setAllowlistEnabled = `-- name: SetAllowlistEnabled :one
-UPDATE app_settings SET ip_allowlist_enabled = $1, updated_at = now() WHERE id RETURNING id, registration_open, updated_at, ip_allowlist_enabled, ip_allowlist, sign_in_channels, alert_new_address, alert_failed_sign_ins, morche_host_added_at, require_two_factor
+UPDATE app_settings SET ip_allowlist_enabled = $1, updated_at = now() WHERE id RETURNING id, registration_open, updated_at, ip_allowlist_enabled, ip_allowlist, sign_in_channels, alert_new_address, alert_failed_sign_ins, morche_host_added_at, require_two_factor, alert_recovery_code
 `
 
 func (q *Queries) SetAllowlistEnabled(ctx context.Context, enabled bool) (AppSetting, error) {
@@ -1539,12 +1540,13 @@ func (q *Queries) SetAllowlistEnabled(ctx context.Context, enabled bool) (AppSet
 		&i.AlertFailedSignIns,
 		&i.MorcheHostAddedAt,
 		&i.RequireTwoFactor,
+		&i.AlertRecoveryCode,
 	)
 	return i, err
 }
 
 const setRegistrationOpen = `-- name: SetRegistrationOpen :one
-UPDATE app_settings SET registration_open = $1, updated_at = now() WHERE id RETURNING id, registration_open, updated_at, ip_allowlist_enabled, ip_allowlist, sign_in_channels, alert_new_address, alert_failed_sign_ins, morche_host_added_at, require_two_factor
+UPDATE app_settings SET registration_open = $1, updated_at = now() WHERE id RETURNING id, registration_open, updated_at, ip_allowlist_enabled, ip_allowlist, sign_in_channels, alert_new_address, alert_failed_sign_ins, morche_host_added_at, require_two_factor, alert_recovery_code
 `
 
 func (q *Queries) SetRegistrationOpen(ctx context.Context, registrationOpen bool) (AppSetting, error) {
@@ -1561,12 +1563,13 @@ func (q *Queries) SetRegistrationOpen(ctx context.Context, registrationOpen bool
 		&i.AlertFailedSignIns,
 		&i.MorcheHostAddedAt,
 		&i.RequireTwoFactor,
+		&i.AlertRecoveryCode,
 	)
 	return i, err
 }
 
 const setRequireTwoFactor = `-- name: SetRequireTwoFactor :one
-UPDATE app_settings SET require_two_factor = $1, updated_at = now() WHERE id RETURNING id, registration_open, updated_at, ip_allowlist_enabled, ip_allowlist, sign_in_channels, alert_new_address, alert_failed_sign_ins, morche_host_added_at, require_two_factor
+UPDATE app_settings SET require_two_factor = $1, updated_at = now() WHERE id RETURNING id, registration_open, updated_at, ip_allowlist_enabled, ip_allowlist, sign_in_channels, alert_new_address, alert_failed_sign_ins, morche_host_added_at, require_two_factor, alert_recovery_code
 `
 
 func (q *Queries) SetRequireTwoFactor(ctx context.Context, requireTwoFactor string) (AppSetting, error) {
@@ -1583,6 +1586,7 @@ func (q *Queries) SetRequireTwoFactor(ctx context.Context, requireTwoFactor stri
 		&i.AlertFailedSignIns,
 		&i.MorcheHostAddedAt,
 		&i.RequireTwoFactor,
+		&i.AlertRecoveryCode,
 	)
 	return i, err
 }
@@ -1594,10 +1598,11 @@ UPDATE app_settings SET
     sign_in_channels = $3,
     alert_new_address = $4,
     alert_failed_sign_ins = $5,
-    require_two_factor = $6,
+    alert_recovery_code = $6,
+    require_two_factor = $7,
     updated_at = now()
 WHERE id
-RETURNING id, registration_open, updated_at, ip_allowlist_enabled, ip_allowlist, sign_in_channels, alert_new_address, alert_failed_sign_ins, morche_host_added_at, require_two_factor
+RETURNING id, registration_open, updated_at, ip_allowlist_enabled, ip_allowlist, sign_in_channels, alert_new_address, alert_failed_sign_ins, morche_host_added_at, require_two_factor, alert_recovery_code
 `
 
 type SetSecuritySettingsParams struct {
@@ -1606,6 +1611,7 @@ type SetSecuritySettingsParams struct {
 	SignInChannels     []uuid.UUID `json:"sign_in_channels"`
 	AlertNewAddress    bool        `json:"alert_new_address"`
 	AlertFailedSignIns bool        `json:"alert_failed_sign_ins"`
+	AlertRecoveryCode  bool        `json:"alert_recovery_code"`
 	RequireTwoFactor   string      `json:"require_two_factor"`
 }
 
@@ -1616,6 +1622,7 @@ func (q *Queries) SetSecuritySettings(ctx context.Context, arg SetSecuritySettin
 		arg.SignInChannels,
 		arg.AlertNewAddress,
 		arg.AlertFailedSignIns,
+		arg.AlertRecoveryCode,
 		arg.RequireTwoFactor,
 	)
 	var i AppSetting
@@ -1630,6 +1637,7 @@ func (q *Queries) SetSecuritySettings(ctx context.Context, arg SetSecuritySettin
 		&i.AlertFailedSignIns,
 		&i.MorcheHostAddedAt,
 		&i.RequireTwoFactor,
+		&i.AlertRecoveryCode,
 	)
 	return i, err
 }

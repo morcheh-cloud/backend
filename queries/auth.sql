@@ -114,6 +114,7 @@ UPDATE app_settings SET
     sign_in_channels = @sign_in_channels,
     alert_new_address = @alert_new_address,
     alert_failed_sign_ins = @alert_failed_sign_ins,
+    alert_recovery_code = @alert_recovery_code,
     require_two_factor = @require_two_factor,
     updated_at = now()
 WHERE id

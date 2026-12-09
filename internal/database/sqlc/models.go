@@ -235,6 +235,7 @@ type AppSetting struct {
 	AlertFailedSignIns bool        `json:"alert_failed_sign_ins"`
 	MorcheHostAddedAt  *time.Time  `json:"morche_host_added_at"`
 	RequireTwoFactor   string      `json:"require_two_factor"`
+	AlertRecoveryCode  bool        `json:"alert_recovery_code"`
 }
 
 type Asset struct {

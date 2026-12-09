@@ -107,7 +107,8 @@ func (a *authz) securityAlert(kind string, msg notify.Message) {
 			slog.Warn("security alert: settings", "error", err)
 			return
 		}
-		if (kind == "new_address" && !st.AlertNewAddress) || (kind == "failed" && !st.AlertFailedSignIns) {
+		if (kind == "new_address" && !st.AlertNewAddress) || (kind == "failed" && !st.AlertFailedSignIns) ||
+			(kind == "recovery_code" && !st.AlertRecoveryCode) {
 			return
 		}
 		if a.up.panelURL != "" {
@@ -162,6 +163,33 @@ func (a *authz) alertFailures(u sqlc.User, ip, ua string, count int64, fromOne b
 		Text:   text + " Further tries are refused for a while.",
 		Fields: signInFields(u.Username, ip, ua, at), At: at,
 		Data: map[string]any{"type": "sign_in_failed", "user_id": u.ID.String(), "username": u.Username, "ip": ip, "count": count},
+	})
+}
+
+// alertRecoveryCode tells the channels a recovery code was used: the phone is
+// lost, or someone else has the codes. what = "sign in", "turn off two-step
+// sign-in"…; left = codes still unused.
+func (a *authz) alertRecoveryCode(ctx context.Context, u sqlc.User, what string) {
+	cl := clientOf(ctx)
+	left := -1
+	// Gone (turned off) = no count to give.
+	if n, err := a.q.CountRecoveryCodes(ctx, u.ID); err == nil && n.Total > 0 {
+		left = int(n.LeftCount)
+	}
+	at := time.Now()
+	name := cmpOr(u.FullName, u.Username)
+	text := fmt.Sprintf("%s used a two-step recovery code to %s, instead of the authenticator app.", name, what)
+	if left >= 0 {
+		text += fmt.Sprintf(" %d of their codes are left.", left)
+	}
+	text += " If it wasn't them, block the account and set a new password."
+	f := append(signInFields(u.Username, cl.ip, cl.userAgent, at), notify.Field{Name: "Used to", Value: what})
+	a.securityAlert("recovery_code", notify.Message{
+		Event: notify.EventSecurity,
+		Title: "Recovery code used: " + u.Username,
+		Text:  text, Fields: f, At: at,
+		Data: map[string]any{"type": "sign_in_recovery_code", "user_id": u.ID.String(), "username": u.Username,
+			"ip": cl.ip, "used_to": what, "codes_left": left},
 	})
 }
 
@@ -350,6 +378,7 @@ type SecuritySettingsBody struct {
 	SignInChannels     []string     `json:"sign_in_channels" maxItems:"20" doc:"Notification channels that get sign-in alerts."`
 	AlertNewAddress    bool         `json:"alert_new_address"`
 	AlertFailedSignIns bool         `json:"alert_failed_sign_ins"`
+	AlertRecoveryCode  bool         `json:"alert_recovery_code" doc:"Someone used a two-step recovery code."`
 	RequireTwoFactor   string       `json:"require_two_factor" enum:"off,admins,everyone" doc:"Who must sign in with an authenticator app too."`
 }
 
@@ -600,7 +629,8 @@ func registerSignIns(api huma.API, a *authz) {
 		st, err := a.q.SetSecuritySettings(ctx, sqlc.SetSecuritySettingsParams{
 			IpAllowlistEnabled: b.AllowlistEnabled, IpAllowlist: list, SignInChannels: channels,
 			AlertNewAddress: b.AlertNewAddress, AlertFailedSignIns: b.AlertFailedSignIns,
-			RequireTwoFactor: b.RequireTwoFactor,
+			AlertRecoveryCode: b.AlertRecoveryCode,
+			RequireTwoFactor:  b.RequireTwoFactor,
 		})
 		if err != nil {
 			return nil, internalError(err)
@@ -711,6 +741,7 @@ func (a *authz) securityOut(ctx context.Context, st sqlc.AppSetting) (*SecurityS
 	}
 	out.Body.AlertNewAddress = st.AlertNewAddress
 	out.Body.AlertFailedSignIns = st.AlertFailedSignIns
+	out.Body.AlertRecoveryCode = st.AlertRecoveryCode
 	out.Body.RequireTwoFactor = st.RequireTwoFactor
 	tf, err := a.q.CountTwoFactor(ctx)
 	if err != nil {

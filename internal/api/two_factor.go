@@ -290,6 +290,9 @@ func registerTwoFactor(api huma.API, a *authz) {
 		if newAddress {
 			a.alertNewAddress(u, cl.ip, cl.userAgent)
 		}
+		if recovery {
+			a.alertRecoveryCode(ctx, u, "sign in")
+		}
 		me := a.panelUser(u)
 		return &AuthLoginOutput{
 			SetCookie: []http.Cookie{session, a.clearChallengeCookie()},
@@ -329,12 +332,12 @@ func registerTwoFactor(api huma.API, a *authz) {
 
 	// confirmCode checks a code from the current app (or a recovery code)
 	// before the second step itself changes.
-	confirmCode := func(ctx context.Context, u sqlc.User, code string) error {
+	confirmCode := func(ctx context.Context, u sqlc.User, code, what string) error {
 		key := "2fa:confirm:" + u.ID.String()
 		if a.hit(ctx, key, 15*time.Minute) > 5 {
 			return errTooMany()
 		}
-		_, ok, err := a.checkSecondFactor(ctx, a.q, u, code)
+		recovery, ok, err := a.checkSecondFactor(ctx, a.q, u, code)
 		if err != nil {
 			return internalError(err)
 		}
@@ -342,6 +345,9 @@ func registerTwoFactor(api huma.API, a *authz) {
 			return fieldError("body.code", "That code isn't right.", nil)
 		}
 		a.forget(ctx, key)
+		if recovery {
+			a.alertRecoveryCode(ctx, u, what)
+		}
 		return nil
 	}
 
@@ -362,7 +368,7 @@ func registerTwoFactor(api huma.API, a *authz) {
 			return nil, err
 		}
 		if u.TotpEnabledAt != nil {
-			if err := confirmCode(ctx, u, in.Body.Code); err != nil {
+			if err := confirmCode(ctx, u, in.Body.Code, "move two-step sign-in to a new phone"); err != nil {
 				return nil, err
 			}
 		}
@@ -458,8 +464,11 @@ func registerTwoFactor(api huma.API, a *authz) {
 			return nil, errTooMany()
 		}
 		var nu sqlc.User
+		var recovery bool
 		err := a.inTx(ctx, func(q *sqlc.Queries) error {
-			_, ok, err := a.checkSecondFactor(ctx, q, u, in.Body.Code)
+			var ok bool
+			var err error
+			recovery, ok, err = a.checkSecondFactor(ctx, q, u, in.Body.Code)
 			if err != nil {
 				return internalError(err)
 			}
@@ -478,6 +487,9 @@ func registerTwoFactor(api huma.API, a *authz) {
 			return nil, err
 		}
 		a.forget(ctx, key)
+		if recovery {
+			a.alertRecoveryCode(ctx, u, "turn off two-step sign-in")
+		}
 		a.invalidate()
 		return state(ctx, nu)
 	})
@@ -494,7 +506,7 @@ func registerTwoFactor(api huma.API, a *authz) {
 		if err := confirmPassword(ctx, u, in.Body.Password); err != nil {
 			return nil, err
 		}
-		if err := confirmCode(ctx, u, in.Body.Code); err != nil {
+		if err := confirmCode(ctx, u, in.Body.Code, "make new recovery codes"); err != nil {
 			return nil, err
 		}
 		codes, err := newRecoveryCodes(ctx, a.q, u.ID)
